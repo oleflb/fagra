@@ -45,6 +45,9 @@ pub struct UpdateStatistics {
 
 /// Reuse linearized factors and a square-root elimination forest across Gauss–Newton steps.
 ///
+/// Use a [`crate::states!`] schema whose variables all implement `Clone`. Their clones
+/// must preserve the state independently so solver points can diverge from published values.
+///
 /// Changing the rank tolerance or [ordering group](Self::set_ordering_group), or calling
 /// [`TrackedProblem::invalidate_all`], makes the next update rebuild from published estimates.
 /// With selected output, [materialize all estimates](super::SelectedSession::materialize_all)

@@ -109,3 +109,21 @@ Ranges are observed minima and maxima. Dropping the workload returned live bytes
 - Selected total medians increased from 31.039 to 111.060 µs at window 10 as visuals went from 0 to 32. At four visuals, medians ranged from 49.404 to 104.127 µs despite matching reported numerical work maxima across windows.
 - Single runs on one host. CPU frequency, scheduling, and sibling contention were not controlled; the selected maximum reached 8.744 ms at window 50 with no visuals. The batch p95 and p99 at windows 50 and 100 are both the maximum of five frames.
 - This constant-Jacobian chain with a shared alignment and selected output does not exercise nonlinear relinearization, arbitrary graph topology, or full estimate publication. Zero allocation calls describe the observed intervals of this workload.
+
+## Nonlinear relinearization: Full, Threshold, and Budgeted
+
+```sh
+cargo run --release --example incremental_nonlinear
+```
+
+In this deterministic `f64` 2-D scenario, each frame adds odometry and nonlinear ranges to two elevated beacons. All range factors share an estimated 2-D map translation. One range is an outlier every 23 frames; clean ranges for the affected pose arrive four frames later. Each mode takes one incremental Gauss–Newton step, publishes the live window, and retires the oldest pose once the window exceeds 10 poses. Threshold and Budgeted use a 45 mm per-coordinate refresh threshold; Budgeted allows 1,200 units of estimated work and at most two eligible deferrals per point.
+
+One release run, 1,024 measured frames per mode, in fixed order (Full, Threshold, Budgeted) each frame. Errors compare the newest pose estimate at each frame in the same coordinate system. Full refreshes all moved points and serves as the incremental reference. Latency includes graph edits, update, and retirement; it excludes input generation and warm-up.
+
+| Mode | Truth RMSE (mm) | RMSE vs Full (mm) | Peak drift vs Full (mm) | Blocks relinearized | Point deferrals / forced refreshes | Refresh-budget overrun frames | p50 / p95 / p99 (µs) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Full | 115.47 | 0 | 0 | 11,263 | 0 / 0 | 0 | 38.14 / 39.06 / 42.85 |
+| Threshold | 115.44 | 0.31 | 1.54 | 1,752 | 0 / 0 | 0 | 13.38 / 34.78 / 38.27 |
+| Budgeted | 115.41 | 0.43 | 2.33 | 1,633 | 899 / 327 | 123 | 13.90 / 37.45 / 38.51 |
+
+Budgeted refreshed fewer blocks than Threshold, but all three observed latency percentiles were higher: this run provides no evidence of a latency gain from budgeting. The budget limits estimated optional refresh work, so it does not bound frame latency. The errors and timings describe one synthetic trajectory and one configuration; they do not establish accuracy or latency on other workloads.
