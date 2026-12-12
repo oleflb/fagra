@@ -186,20 +186,19 @@ where
         }
         options.validate()?;
         self.graph.validate_requested(requested)?;
-        self.restart_required = true;
-        let report = self
-            .solver
-            .update_selected(&mut self.graph, options, requested)
-            .inspect_err(|_| self.history = None)?;
-        if report.rebuilt || self.history_pending {
-            self.history = None;
-        }
-        self.history_pending = self.history.is_some();
-        self.published.clear();
-        self.published.extend(requested.iter().copied());
-        self.all_published = false;
-        self.restart_required = false;
-        Ok(report)
+        self.run_numerical(|session| {
+            let report = session
+                .solver
+                .update_selected(&mut session.graph, options, requested)?;
+            if report.rebuilt || session.history_pending {
+                session.history = None;
+            }
+            session.history_pending = session.history.is_some();
+            session.published.clear();
+            session.published.extend(requested.iter().copied());
+            session.all_published = false;
+            Ok(report)
+        })
     }
 
     /// Propagate approximate historical output for the current model after a selected update.
@@ -300,12 +299,11 @@ where
     pub fn materialize_all(&mut self) -> Result<(), SolverError> {
         self.require_current()?;
         if !self.all_published {
-            self.restart_required = true;
-            self.solver
-                .materialize_all(&mut self.graph)
-                .inspect_err(|_| self.history = None)?;
-            self.all_published = true;
-            self.restart_required = false;
+            self.run_numerical(|session| {
+                session.solver.materialize_all(&mut session.graph)?;
+                session.all_published = true;
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -346,6 +344,17 @@ where
         self.history = None;
         self.solver.restart_from_published();
         self.restart_required = false;
+    }
+
+    fn run_numerical<T>(
+        &mut self,
+        work: impl FnOnce(&mut Self) -> Result<T, SolverError>,
+    ) -> Result<T, SolverError> {
+        // Leave the flag armed if the work returns an error or unwinds.
+        self.restart_required = true;
+        let output = work(self).inspect_err(|_| self.history = None)?;
+        self.restart_required = false;
+        Ok(output)
     }
 
     fn require_current(&self) -> Result<(), KeyError> {
