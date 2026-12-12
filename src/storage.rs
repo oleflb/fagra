@@ -279,6 +279,21 @@ impl<T: Variable> StatePool<T> {
         }
     }
 
+    pub(crate) fn validate_point_swap(&self, len: usize) -> Result<(), EvaluationError> {
+        assert!(
+            !self.trial_active,
+            "cannot swap points during a batch trial"
+        );
+        if self.entries.values.len() != len {
+            return Err(EvaluationError::DimensionMismatch);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn swap_point_values(&mut self, values: &mut Vec<T>) {
+        std::mem::swap(&mut self.entries.values, values);
+    }
+
     pub(crate) fn prepare_trial(&mut self) {
         self.reject_trial();
         // Preserve user-reserved capacity when acceptance swaps the two buffers.

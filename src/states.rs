@@ -1,5 +1,7 @@
+use std::convert::Infallible;
+
 use crate::storage::{PoolAccess, StatePool};
-use crate::{KeyError, Real, StateKey, Variable};
+use crate::{EvaluationError, KeyError, Real, SolverError, StateKey, Variable};
 
 /// An owned, schema-typed snapshot of state values and their identities.
 ///
@@ -141,13 +143,137 @@ impl<Head: crate::storage::StatePoolSnapshot, Tail: SnapshotPools> SnapshotPools
     }
 }
 
+/// Solver-owned linearization points for a state schema; internal macro plumbing.
+/// Each variable's `Clone` must preserve the value independently of later edits.
+#[doc(hidden)]
+pub trait IncrementalStates: StateSchema {
+    type Points: Default;
+
+    fn visit_points<V: PointVisitor<Self::Scalar>>(
+        &mut self,
+        points: &mut Self::Points,
+        visitor: &mut V,
+    ) -> Result<(), V::Error>;
+}
+
+/// One family's linearization points, in the same dense order as its state pool.
+#[doc(hidden)]
+pub struct PoolPoints<T> {
+    pub(crate) theta: Vec<T>,
+}
+
+impl<T> Default for PoolPoints<T> {
+    fn default() -> Self {
+        Self { theta: Vec::new() }
+    }
+}
+
+/// A paired pass over state pools and their solver-owned points.
+#[doc(hidden)]
+pub trait PointVisitor<R: Real> {
+    type Error;
+
+    fn pool<T: Variable<Scalar = R> + Clone>(
+        &mut self,
+        pool: &mut StatePool<T>,
+        points: &mut PoolPoints<T>,
+    ) -> Result<(), Self::Error>;
+}
+
+/// Conditional paired traversal over the generated pool list; internal macro plumbing.
+#[doc(hidden)]
+pub trait PointPools<R: Real>: StatePools {
+    type Points: Default;
+
+    fn visit_points<V: PointVisitor<R>>(
+        pools: Self::Mut<'_>,
+        points: &mut Self::Points,
+        visitor: &mut V,
+    ) -> Result<(), V::Error>;
+}
+
+impl<R: Real> PointPools<R> for () {
+    type Points = ();
+
+    fn visit_points<V: PointVisitor<R>>(_: (), _: &mut (), _: &mut V) -> Result<(), V::Error> {
+        Ok(())
+    }
+}
+
+impl<R: Real, T: Variable<Scalar = R> + Clone, Tail: PointPools<R>> PointPools<R>
+    for (StatePool<T>, Tail)
+{
+    type Points = (PoolPoints<T>, Tail::Points);
+
+    fn visit_points<V: PointVisitor<R>>(
+        pools: Self::Mut<'_>,
+        points: &mut Self::Points,
+        visitor: &mut V,
+    ) -> Result<(), V::Error> {
+        visitor.pool(pools.0, &mut points.0)?;
+        Tail::visit_points(pools.1, &mut points.1, visitor)
+    }
+}
+
+/// Evaluate against points with the original schema and key directories. The
+/// caller maintains dense alignment and must leave values and membership alone
+/// inside the callback. Its mutable schema borrow is for prior evaluation.
+#[allow(dead_code, reason = "The incremental solver will consume this API")]
+pub(crate) fn with_points<S: IncrementalStates, T>(
+    states: &mut S,
+    points: &mut S::Points,
+    evaluate: impl FnOnce(&mut S) -> Result<T, SolverError>,
+) -> Result<T, SolverError> {
+    struct CheckLengths;
+    impl<R: Real> PointVisitor<R> for CheckLengths {
+        type Error = EvaluationError;
+
+        fn pool<T: Variable<Scalar = R> + Clone>(
+            &mut self,
+            pool: &mut StatePool<T>,
+            points: &mut PoolPoints<T>,
+        ) -> Result<(), Self::Error> {
+            pool.validate_point_swap(points.theta.len())
+        }
+    }
+
+    struct Swap;
+    impl<R: Real> PointVisitor<R> for Swap {
+        type Error = Infallible;
+
+        fn pool<T: Variable<Scalar = R> + Clone>(
+            &mut self,
+            pool: &mut StatePool<T>,
+            points: &mut PoolPoints<T>,
+        ) -> Result<(), Self::Error> {
+            pool.swap_point_values(&mut points.theta);
+            Ok(())
+        }
+    }
+
+    struct Restore<'a, S: IncrementalStates> {
+        states: &'a mut S,
+        points: &'a mut S::Points,
+    }
+    impl<S: IncrementalStates> Drop for Restore<'_, S> {
+        fn drop(&mut self) {
+            let Ok(()) = self.states.visit_points(self.points, &mut Swap);
+        }
+    }
+
+    states.visit_points(points, &mut CheckLengths)?;
+    let Ok(()) = states.visit_points(points, &mut Swap);
+    let restore = Restore { states, points };
+    evaluate(restore.states)
+}
+
 /// Statically selected, checked access to variables of type `T`.
 ///
 /// Provided automatically for schemas declared with [`states!`](crate::states!).
 /// Factor authors only need this read-only trait; typed pool access and bulk
 /// traversal belong to the solver's internal interfaces.
 pub trait StateStore<T: Variable> {
-    /// Borrow the current estimate, rather than its linearization anchor.
+    /// Borrow the value for this evaluation. Graph reads expose the published estimate.
     ///
     /// Returns an error for a removed, unknown, or foreign key.
     fn get(&self, key: StateKey<T>) -> Result<&T, KeyError>;
@@ -266,6 +392,10 @@ macro_rules! states {
             #[doc(hidden)]
             pub struct __FagraStateSnapshot<T>(T);
 
+            #[doc(hidden)]
+            #[derive(::core::default::Default)]
+            pub struct __FagraStatePoints<T>(T);
+
             $crate::states!(@conditional [$name] [$($scalar)?]);
         };
     };
@@ -296,6 +426,22 @@ macro_rules! states {
 
             fn restore_snapshot(&mut self, snapshot: Self::Snapshot) {
                 __Pools::restore(__FagraStateAccess::pools_mut(self), snapshot.0);
+            }
+        }
+
+        impl<$($scalar: $crate::Real,)? __Pools> $crate::__private::IncrementalStates for $name$(<$scalar>)?
+        where
+            Self: __FagraStateAccess<Pools = __Pools>,
+            __Pools: $crate::__private::PointPools<<Self as $crate::__private::StateSchema>::Scalar>,
+        {
+            type Points = __FagraStatePoints<__Pools::Points>;
+
+            fn visit_points<__Visitor: $crate::__private::PointVisitor<Self::Scalar>>(
+                &mut self,
+                points: &mut Self::Points,
+                visitor: &mut __Visitor,
+            ) -> ::core::result::Result<(), __Visitor::Error> {
+                __Pools::visit_points(__FagraStateAccess::pools_mut(self), &mut points.0, visitor)
             }
         }
     };
@@ -361,4 +507,88 @@ macro_rules! states {
         $crate::states!(@access [$name $($scalar)?] $($rest)*);
     };
     (@access [$name:ident $($scalar:ident)?]) => {};
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::variable::test_support::Vector;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    impl<const N: usize> Clone for Vector<N> {
+        fn clone(&self) -> Self {
+            Self::exp(&self.log())
+        }
+    }
+
+    crate::states! { States { scalars: Vector<1>, pairs: Vector<2> } }
+
+    #[test]
+    fn scoped_points_restore_published_values_on_error_and_unwind() -> Result<(), SolverError> {
+        struct ShiftPoints;
+        impl PointVisitor<f64> for ShiftPoints {
+            type Error = Infallible;
+
+            fn pool<T: Variable<Scalar = f64> + Clone>(
+                &mut self,
+                pool: &mut StatePool<T>,
+                points: &mut PoolPoints<T>,
+            ) -> Result<(), Self::Error> {
+                let mut step = T::identity().log();
+                step.fill(1.0);
+                points
+                    .theta
+                    .extend(pool.iter().map(|(_, value)| value.retract(&step)));
+                Ok(())
+            }
+        }
+
+        let mut states = States::default();
+        let scalar = states.scalars.insert(Vector::identity());
+        let pair = states.pairs.insert(Vector::identity());
+        let mut points = <States as IncrementalStates>::Points::default();
+        let Ok(()) = states.visit_points(&mut points, &mut ShiftPoints);
+
+        let evaluate = |states: &mut States| -> Result<(), SolverError> {
+            assert_eq!(states.get(scalar)?.log().as_slice(), &[1.0]);
+            assert_eq!(states.get(pair)?.log().as_slice(), &[1.0, 1.0]);
+            Ok(())
+        };
+        let check_published = |states: &States| -> Result<(), SolverError> {
+            assert_eq!(states.get(scalar)?.log().as_slice(), &[0.0]);
+            assert_eq!(states.get(pair)?.log().as_slice(), &[0.0, 0.0]);
+            Ok(())
+        };
+
+        with_points(&mut states, &mut points, evaluate)?;
+        check_published(&states)?;
+        let error = with_points(&mut states, &mut points, |states| {
+            evaluate(states)?;
+            Err::<(), _>(SolverError::LinearSolveFailed)
+        });
+        assert!(matches!(error, Err(SolverError::LinearSolveFailed)));
+        check_published(&states)?;
+
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            with_points::<_, ()>(&mut states, &mut points, |states| {
+                evaluate(states)?;
+                std::panic::resume_unwind(Box::new("evaluator panic"))
+            })
+        }));
+        let Err(payload) = panic else {
+            panic!("expected evaluator panic");
+        };
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"evaluator panic"));
+        check_published(&states)?;
+        with_points(&mut states, &mut points, evaluate)?;
+
+        states.pairs.insert(Vector::identity());
+        let mismatch =
+            with_points::<_, ()>(&mut states, &mut points, |_| panic!("mismatched pool"));
+        assert!(matches!(
+            mismatch,
+            Err(SolverError::Evaluation(EvaluationError::DimensionMismatch))
+        ));
+        check_published(&states)
+    }
 }
