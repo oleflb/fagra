@@ -83,6 +83,26 @@ Four visuals, 4,096 untimed frames per window. Each interval shows **total calls
 
 The first observed zero-call interval began at step 1,025 for windows 2–20, 2,049 for window 50, and 3,073 for window 100. Interval totals do not identify the exact last allocating frame or measure allocation bytes.
 
+## Selected heap usage before row reuse optimization
+
+These runs predate size-matched reuse of cached factor row buffers. The temporary source snapshot was verified against `bb752ef` plus in-progress budgeted-refresh changes; the benchmark used threshold relinearization.
+
+Five untimed release runs per window, with four visuals. A Rust global allocator wrapper tracked successful requested bytes. Peak and retained live bytes subtract the baseline taken after the reference check, immediately before graph creation. Frame 0 is after window fill and three warm-up frames; later checkpoints are after retirement. Cumulative allocated bytes include only post-warm-up requests. A realloc contributes its full new size to that total and only its size change to live bytes.
+
+| Window | Post-warm-up frames | Peak live bytes | Retained live bytes | Cumulative allocated bytes |
+|---:|---:|---:|---:|---:|
+| 5 | 0 | 184,716–189,252 | 184,716–189,252 | 0 |
+| 5 | 1,000 | 272,340–276,572 | 267,652–271,884 | 94,920–106,976 |
+| 5 | 10,000 | 275,988–276,572 | 271,812–271,884 | 103,256–106,976 |
+| 20 | 0 | 460,188–481,172 | 460,188–479,772 | 0 |
+| 20 | 1,000 | 763,836 | 763,836 | 335,112–374,312 |
+| 20 | 10,000 | 763,836 | 763,836 | 335,112–374,312 |
+| 100 | 0 | 1,954,756–1,957,948 | 1,954,756–1,957,948 | 0 |
+| 100 | 1,000 | 3,269,908–3,365,772 | 3,253,892–3,333,508 | 1,590,264–1,738,400 |
+| 100 | 10,000 | 3,467,260–3,467,332 | 3,467,260–3,467,332 | 1,887,080–1,890,920 |
+
+Ranges are observed minima and maxima. Dropping the workload returned live bytes to baseline in every run. The counters exclude allocator overhead, RSS, and allocations outside Rust's global allocator. Batch and post-optimization heap usage were not measured here.
+
 ## Comparisons and limits
 
 - At four visuals, batch/selected total median ratios were 2.7×, 10×, 31× and 145× for windows 2–20. The ratios at 50 and 100 (roughly 930× and 11,500×) are exploratory: only five batch samples versus 1,024 selected. These compare complete frame paths, including separate fresh covariance in batch mode and different retirement methods.
