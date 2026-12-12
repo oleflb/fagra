@@ -163,3 +163,27 @@ One release run, 1,024 measured frames per mode, in fixed order (Full, Threshold
 | Budgeted | 115.41 | 0.43 | 2.33 | 1,633 | 899 / 327 | 123 | 13.90 / 37.45 / 38.51 |
 
 Budgeted refreshed fewer blocks than Threshold, but all three observed latency percentiles were higher: this run provides no evidence of a latency gain from budgeting. The budget limits estimated optional refresh work, so it does not bound frame latency. The errors and timings describe one synthetic trajectory and one configuration; they do not establish accuracy or latency on other workloads.
+
+## Selected updates with delayed factor invalidation
+
+Two release runs of `6fe6c707`, pinned to CPU 2 on the Ryzen host above, with 100 retained navigation states, four visual observations per frame, and 2,048 samples per case per run. Each selected update requests the newest navigation state and alignment.
+
+| Pending edits at update | Factors linearized | Dependencies visited | Nodes rebuilt | Run 1 median / p95 (µs) | Run 2 median / p95 (µs) |
+|---|---:|---:|---:|---:|---:|
+| Empty, synchronized | 0 | 0 | 0 | 0.701 / 0.732 | 1.222 / 1.342 |
+| Append-only | 5 | 10 | 3 | 24.586 / 24.857 | 48.912 / 53.121 |
+| Invalidate age 0 | 1 | 2 | 2 | 8.847 / 8.937 | 16.852 / 17.563 |
+| Invalidate age 4 | 1 | 2 | 6 | 61.325 / 64.401 | 120.047 / 128.773 |
+| Invalidate age 19 | 1 | 2 | 21 | 257.736 / 271.532 | 507.938 / 576.858 |
+| Invalidate age 49 | 1 | 2 | 51 | 658.722 / 691.715 | 887.093 / 1443.010 |
+| Invalidate age 99 | 1 | 2 | 101 | 1326.701 / 1519.335 | 1559.360 / 2402.049 |
+
+For each work counter, median and p95 were identical across both runs, including two blocks backsolved and zero full rebuilds. Invalidation relinearized just one factor at every age; the repair reached more nodes as the factor aged. Absolute timings varied across the two runs.
+
+**Reproduce:** Adapt the selected driver for `examples/incremental.rs` at `6fe6c707` (`examples/incremental/selected.rs`). Keep its threshold settings and frame generator. Start a fresh session per case in table order, fill the window, and discard 67 rolling iterations (the usual three plus 64). Record 2,048 samples, taking independent nearest-rank median and p95 for elapsed time and each `UpdateStatistics` counter. Build with `cargo build --locked --release --example incremental` and pin the adapted executable with `taskset -c 2`.
+
+1. Retain the last camera factor key from each appended frame in a deque parallel to the navigation states. Each iteration appends one navigation state, its motion factor, and four camera factors, then calls `update_selected`, queries covariance, and retires the oldest state and its deque entry.
+2. **Append-only:** Time that first `update_selected`. The only pending edits are the new state and five factors. It runs with 101 navigation states before retirement; the rolling window still returns to 100 each frame.
+3. **Empty and invalidation:** After retirement, time a second `update_selected` with the same requested blocks. For empty, leave the graph synchronized with no pending edits. For invalidation, first call `invalidate_factor` on the saved camera key at deque index `99 - age`, leaving its measurement unchanged. Age 0 is newest; age 99 is oldest.
+
+Start the timer immediately before the measured `update_selected` and stop it on return. Appending, marking the factor stale, reading estimates, querying covariance, and retiring the leaf are all outside the timer.
