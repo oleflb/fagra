@@ -183,6 +183,49 @@ impl<S: StateSchema, F: FactorSchema<S, Scalar = S::Scalar>> TrackedProblem<S, F
         self.acknowledged == Some(stamp) && self.changes.is_empty()
     }
 
+    /// Retire one leaf against the current model without replaying graph edits.
+    ///
+    /// `stage` must preflight all graph and cache edits before publication. It
+    /// may call `Priors::replace_from_message` as its final fallible step to
+    /// publish the replacement prior. The returned commit applies the remaining
+    /// prepared edits, including removing `leaf`, without returning errors.
+    ///
+    /// A stage error must leave the graph and current model intact; the old
+    /// stamp is restored. A panic in either phase leaves the stamp invalidated.
+    /// Graph changes are not rolled back on panic, including panicking user destructors.
+    #[allow(dead_code, reason = "The incremental solver will consume this API")]
+    pub(crate) fn retire_incremental<T, Commit>(
+        &mut self,
+        stamp: PoolId,
+        leaf: BlockId,
+        stage: impl FnOnce(&mut S, &mut F, &mut Priors<S::Scalar>) -> Result<Commit, SolverError>,
+    ) -> Result<(PoolId, T), SolverError>
+    where
+        Commit: FnOnce(&mut S, &mut F, &mut Priors<S::Scalar>) -> T,
+    {
+        if !self.is_current(stamp) {
+            return Err(KeyError::Stale.into());
+        }
+        self.insertion_order
+            .sequence(leaf)
+            .ok_or(KeyError::Unknown)?;
+
+        let next_stamp = PoolId::new();
+        self.acknowledged = None;
+        let (states, factors, priors) = self.problem.incremental_parts();
+        let commit = match stage(states, factors, priors) {
+            Ok(commit) => commit,
+            Err(error) => {
+                self.acknowledged = Some(stamp);
+                return Err(error);
+            }
+        };
+        let output = commit(states, factors, priors);
+        self.insertion_order.sequences.remove(&leaf);
+        self.acknowledged = Some(next_stamp);
+        Ok((next_stamp, output))
+    }
+
     /// Request a full rebuild, superseding pending changes.
     ///
     /// Use this if dependencies changed or the affected factor keys are unknown.
@@ -482,6 +525,69 @@ impl<S: StateSchema, F: FactorSchema<S, Scalar = S::Scalar>> BatchProblem<S, F>
 mod tests {
     use super::*;
     use crate::{StateStore, variable::test_support::Vector};
+
+    #[test]
+    fn retirement_requires_current_stamp() -> Result<(), SolverError> {
+        type Scalar = Vector<1>;
+        crate::states! { States { values: Scalar } }
+        crate::factors! { Factors {} }
+        type Commit = fn(&mut States, &mut Factors, &mut Priors<f64>);
+
+        let mut tracked = TrackedProblem::new(Problem::<States, Factors>::new());
+        let key = tracked.add(Scalar::identity());
+        let leaf = key.block_id();
+        let (old_stamp, ()) = tracked.update_incremental(None, |_, _, _, _, _| Ok(()))?;
+        let survivor = tracked.add(Scalar::identity());
+
+        let mut staged = 0;
+        let mut stage = |_: &mut States, _: &mut Factors, _: &mut Priors<f64>| {
+            staged += 1;
+            Ok(
+                move |states: &mut States, _: &mut Factors, _: &mut Priors<f64>| {
+                    states.pool_mut().remove(key).expect("live leaf");
+                },
+            )
+        };
+        assert!(matches!(
+            tracked.retire_incremental(old_stamp, leaf, &mut stage),
+            Err(SolverError::Key(KeyError::Stale))
+        ));
+        assert_eq!(
+            tracked.changes(),
+            &[ProblemChange::StateAdded(survivor.block_id())]
+        );
+        let (stamp, ()) = tracked.update_incremental(Some(old_stamp), |_, _, _, _, _| Ok(()))?;
+        assert!(matches!(
+            tracked.retire_incremental(old_stamp, leaf, &mut stage),
+            Err(SolverError::Key(KeyError::Stale))
+        ));
+
+        let failed = tracked.retire_incremental(stamp, leaf, |_, _, _| -> Result<Commit, _> {
+            Err(SolverError::LinearSolveFailed)
+        });
+        assert!(matches!(failed, Err(SolverError::LinearSolveFailed)));
+        assert!(tracked.is_current(stamp));
+        assert!(tracked.get(key).is_ok());
+
+        let (next_stamp, ()) = tracked.retire_incremental(stamp, leaf, stage)?;
+        assert_eq!(staged, 1);
+        assert!(matches!(tracked.get(key), Err(KeyError::Stale)));
+        assert!(tracked.get(survivor).is_ok());
+        assert_eq!(tracked.insertion_order.sequence(leaf), None);
+        assert!(!tracked.is_current(stamp));
+        assert!(tracked.is_current(next_stamp));
+
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tracked.retire_incremental(
+                next_stamp,
+                survivor.block_id(),
+                |_, _, _| -> Result<Commit, _> { panic!("retirement stage panicked") },
+            )
+        }));
+        assert!(unwind.is_err());
+        assert!(!tracked.is_current(next_stamp));
+        Ok(())
+    }
 
     #[test]
     fn insertion_order_survives_rebuild_and_rebases_on_full_restore()
