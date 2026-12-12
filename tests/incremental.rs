@@ -436,3 +436,86 @@ fn selected_failure_allows_restart_or_escape_with_published_values() -> Result<(
     );
     Ok(())
 }
+
+#[test]
+fn historical_propagation_skips_small_changes_and_resyncs() -> Result<(), SolverError> {
+    let mut session = SelectedSession::new(graph(), IncrementalGaussNewton::new());
+    let oldest = session.add(Scalar(-2.));
+    let middle = session.add(Scalar(-1.));
+    let root = session.add(Scalar(0.));
+    session.add_factor(difference(oldest, middle, 1.))?;
+    session.add_factor(difference(middle, root, 1.))?;
+    let target = Rc::new(Cell::new(0.));
+    let batch = session.add_batch(Measurements(Rc::clone(&target)));
+    let anchor = session.add_factor_to(batch, root)?;
+    // Keep the linearization charts fixed so a root measurement edit dirties only the root.
+    session.set_relinearization_threshold(root, fagra::Tangent::<Scalar>::repeat(10.))?;
+    let options = IncrementalOptions {
+        relinearization: Relinearization::Thresholds,
+        ..Default::default()
+    };
+    let requested = [root.block_id()];
+    let move_root = |session: &mut SelectedSession<_, _>, value| {
+        target.set(value);
+        session.invalidate_factor(anchor)
+    };
+
+    session.update_selected(&options, &requested)?;
+    session.propagate_history(0.)?;
+    move_root(&mut session, 0.25)?;
+    assert!(matches!(
+        session.approximate_estimate(oldest),
+        Err(SolverError::Key(KeyError::Stale))
+    ));
+    session.update_selected(&options, &requested)?;
+    assert!(matches!(
+        session.approximate_estimate(oldest),
+        Err(SolverError::Key(KeyError::Stale))
+    ));
+    assert_eq!(session.propagate_history(0.)?.blocks_solved, 3);
+    session.materialize_all()?;
+    for key in [oldest, middle, root] {
+        close(
+            session.approximate_estimate(key)?.0,
+            session.estimate(key)?.0,
+        );
+    }
+
+    let cutoff = 1.;
+    session.propagate_history(cutoff)?;
+    move_root(&mut session, 0.5)?;
+    session.update_selected(&options, &requested)?;
+    assert_eq!(session.propagate_history(cutoff)?.blocks_solved, 1);
+    close(session.approximate_estimate(root)?.0, 0.5);
+    assert!(matches!(session.estimate(oldest), Err(KeyError::Stale)));
+    let skipped = session.approximate_estimate(oldest)?.0;
+    session.materialize_all()?;
+    let error = (skipped - session.estimate(oldest)?.0).abs();
+    close(error, 0.25);
+
+    for value in [0.625, 0.75] {
+        move_root(&mut session, value)?;
+        assert!(!session.update_selected(&options, &requested)?.rebuilt);
+        assert!(matches!(
+            session.approximate_estimate(oldest),
+            Err(SolverError::Key(KeyError::Stale))
+        ));
+    }
+    assert_eq!(session.propagate_history(cutoff)?.blocks_solved, 3);
+    session.materialize_all()?;
+    for key in [oldest, middle, root] {
+        close(
+            session.approximate_estimate(key)?.0,
+            session.estimate(key)?.0,
+        );
+    }
+
+    assert_eq!(session.retire_leaf(oldest.block_id())?.removed_states, 1);
+    assert!(matches!(
+        session.approximate_estimate(oldest),
+        Err(SolverError::Key(KeyError::Stale))
+    ));
+    assert_eq!(session.propagate_history(cutoff)?.blocks_solved, 0);
+    close(session.approximate_estimate(middle)?.0, -0.25);
+    Ok(())
+}

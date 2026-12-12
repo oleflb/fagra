@@ -187,6 +187,14 @@ evaluating factors or publishing estimates. For all-output updates use
 `incremental.joint_covariance_view(&mut tracked, &requested)` on the same
 solver and graph, with no pending edits.
 
+For explicitly approximate history, call `session.propagate_history(cutoff)?`
+after each selected update and read `session.approximate_estimate(key)?`.
+This wildfire pass always solves changed fronts. It can skip other solves if
+every separator coordinate has moved by at most `cutoff` since its last solve.
+The cutoff is absolute in tangent units, not an error bound on the estimate.
+The first pass, a changed cutoff, a rebuild or missing a pass requires a full
+history solve. The pass never publishes to the graph or changes exact queries.
+
 [The rolling example](examples/incremental.rs) defaults to batch `DenseQr` with
 fresh covariance. Run `cargo run --release --example incremental -- 10 4 100 selected`
 for [selected updates, cached covariance, and leaf retirement](examples/incremental/selected.rs).

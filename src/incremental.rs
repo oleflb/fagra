@@ -14,5 +14,5 @@ mod tree;
 
 pub use policy::{IncrementalOptions, Relinearization};
 pub use scheduling::{WorkBudget, WorkReport};
-pub use session::SelectedSession;
+pub use session::{HistoryWork, SelectedSession};
 pub use solver::{IncrementalGaussNewton, UpdateStatistics};

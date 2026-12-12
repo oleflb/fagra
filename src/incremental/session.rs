@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 
-use super::{IncrementalGaussNewton, IncrementalOptions, UpdateStatistics};
+use super::{
+    IncrementalGaussNewton, IncrementalOptions, UpdateStatistics, points, tree::wildfire::History,
+};
 use crate::{
     BatchKey, BlockId, Covariance, Factor, FactorBatch, FactorKey, KeyError, MarginalizationReport,
     SolverError, StateKey, StateStore, Tangent, TrackedProblem, Variable,
@@ -9,6 +11,15 @@ use crate::{
     storage::{BatchPool, FactorPool, PoolAccess, StatePool},
 };
 
+/// Work performed by one successful historical propagation.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HistoryWork {
+    /// Fronts inspected, including those skipped by the cutoff.
+    pub blocks_visited: usize,
+    /// Fronts backsolved for approximate output.
+    pub blocks_solved: usize,
+}
+
 /// Owns the graph and its selected-output solver so graph reads cannot bypass freshness checks.
 pub struct SelectedSession<S: IncrementalStates, F> {
     graph: TrackedProblem<S, F>,
@@ -16,6 +27,8 @@ pub struct SelectedSession<S: IncrementalStates, F> {
     published: HashSet<BlockId>,
     all_published: bool,
     restart_required: bool,
+    history: Option<Box<History<S::Scalar>>>,
+    history_pending: bool,
 }
 
 impl<S, F> SelectedSession<S, F>
@@ -31,6 +44,8 @@ where
             published: HashSet::new(),
             all_published: false,
             restart_required: false,
+            history: None,
+            history_pending: false,
         }
     }
 
@@ -114,6 +129,7 @@ where
 
     /// Request a full rebuild on the next update.
     pub fn invalidate_all(&mut self) {
+        self.history = None;
         self.graph.invalidate_all();
     }
 
@@ -126,7 +142,11 @@ where
     where
         S: StateStore<T>,
     {
-        self.solver.set_ordering_group(&self.graph, key, group)
+        self.solver.set_ordering_group(&self.graph, key, group)?;
+        if self.solver.stamp.is_none() {
+            self.history = None;
+        }
+        Ok(())
     }
 
     /// Configure a family's relinearization limits using a live state of that family.
@@ -168,12 +188,70 @@ where
         self.restart_required = true;
         let report = self
             .solver
-            .update_selected(&mut self.graph, options, requested)?;
+            .update_selected(&mut self.graph, options, requested)
+            .inspect_err(|_| self.history = None)?;
+        if report.rebuilt || self.history_pending {
+            self.history = None;
+        }
+        self.history_pending = self.history.is_some();
         self.published.clear();
         self.published.extend(requested.iter().copied());
         self.all_published = false;
         self.restart_required = false;
         Ok(report)
+    }
+
+    /// Propagate approximate historical output for the current model after a selected update.
+    ///
+    /// The finite, nonnegative cutoff applies to absolute changes in separator tangent
+    /// coordinates. The first call backsolves all blocks, as does a cutoff change, rebuild,
+    /// or more than one selected update since propagation. The cutoff bounds skipped
+    /// separator drift, not estimate error. A shared separator can affect an entire tree.
+    pub fn propagate_history(&mut self, cutoff: S::Scalar) -> Result<HistoryWork, SolverError> {
+        self.require_current()?;
+        let tree = &mut self.solver.tree;
+        let dirty = match (&self.history, tree.changed.as_deref()) {
+            (Some(history), Some(dirty)) if history.cutoff() == cutoff => dirty,
+            _ => {
+                self.history = Some(Box::new(History::new(cutoff)?));
+                self.solver.cache.blocks.as_slice()
+            }
+        };
+        let mut history = self.history.take().ok_or(KeyError::Stale)?;
+        let report = history.propagate(tree, dirty)?;
+        let work = HistoryWork {
+            blocks_visited: report.visited,
+            blocks_solved: report.updated.len(),
+        };
+        tree.changed.get_or_insert_with(Vec::new).clear();
+        self.history = Some(history);
+        self.history_pending = false;
+        Ok(work)
+    }
+
+    /// Return an approximate estimate after successful propagation for the current model.
+    /// This does not publish an estimate or change the solver's exact backsolve.
+    pub fn approximate_estimate<T: Variable<Scalar = S::Scalar>>(
+        &mut self,
+        key: StateKey<T>,
+    ) -> Result<T, SolverError>
+    where
+        S: StateStore<T>,
+    {
+        self.graph.get(key)?;
+        self.require_current()?;
+        if self.history_pending {
+            return Err(KeyError::Stale.into());
+        }
+        let delta = self
+            .history
+            .as_ref()
+            .and_then(|history| history.delta(key.block_id()))
+            .ok_or(KeyError::Stale)?;
+        let stamp = self.solver.stamp.ok_or(KeyError::Stale)?;
+        let states = self.graph.current_states(stamp)?;
+        points::estimate(states, &mut self.solver.points, key, delta)
+            .inspect_err(|_| self.history = None)
     }
 
     /// Borrow an estimate published by the current model.
@@ -207,6 +285,12 @@ where
         self.require_current()?;
         let report = self.solver.retire_leaf(&mut self.graph, id)?;
         self.published.remove(&id);
+        if let Some(history) = &mut self.history {
+            history.remove(id);
+        }
+        if let Some(changed) = &mut self.solver.tree.changed {
+            changed.retain(|&changed| changed != id);
+        }
         Ok(report)
     }
 
@@ -216,7 +300,9 @@ where
         self.require_current()?;
         if !self.all_published {
             self.restart_required = true;
-            self.solver.materialize_all(&mut self.graph)?;
+            self.solver
+                .materialize_all(&mut self.graph)
+                .inspect_err(|_| self.history = None)?;
             self.all_published = true;
             self.restart_required = false;
         }
@@ -242,6 +328,7 @@ where
     /// Rebuild on the next update from last-published values and pending edits.
     /// Unpublished estimates from the old model are discarded.
     pub fn restart_from_published(&mut self) {
+        self.history = None;
         self.solver.restart_from_published();
         self.restart_required = false;
     }

@@ -110,6 +110,21 @@ pub(super) fn recenter<S: IncrementalStates>(
     apply_edit(states, points, key, Edit::Recenter(delta))
 }
 
+pub(super) fn estimate<S, T>(
+    states: &mut S,
+    points: &mut S::Points,
+    key: StateKey<T>,
+    delta: &[S::Scalar],
+) -> Result<T, SolverError>
+where
+    S: IncrementalStates + crate::StateStore<T>,
+    T: Variable<Scalar = S::Scalar>,
+{
+    crate::states::with_points(states, points, |states| {
+        Ok(checked_retract(states.get(key)?, delta)?)
+    })
+}
+
 /// Remove a live state and its point together. The retirement caller handles factors and priors.
 pub(super) fn swap_remove<S: IncrementalStates>(
     states: &mut S,
