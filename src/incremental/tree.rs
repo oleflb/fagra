@@ -48,6 +48,8 @@ pub(super) struct Tree<R: Real> {
     repair_heap: BinaryHeap<Reverse<Order>>,
     pending: HashMap<Order, BlockId>,
     tolerance: Option<R>,
+    /// Opt-in list of rebuilt blocks in elimination order, valid after success.
+    pub(super) changed: Option<Vec<BlockId>>,
 }
 
 impl<R: Real> Default for Tree<R> {
@@ -58,6 +60,7 @@ impl<R: Real> Default for Tree<R> {
             repair_heap: BinaryHeap::new(),
             pending: HashMap::new(),
             tolerance: None,
+            changed: None,
             assembly: Assembly {
                 qr: FrontalQr::default(),
                 front: Front::default(),
@@ -104,7 +107,7 @@ impl<R: Real> Tree<R> {
         (node.parent, width.saturating_pow(3))
     }
 
-    /// Check all live blocks are present in strict index order before mutating.
+    /// Check all live blocks are present in strict index order before changing the forest.
     /// If assembly fails after validation, rebuild again before use.
     pub(super) fn rebuild(
         &mut self,
@@ -113,6 +116,9 @@ impl<R: Real> Tree<R> {
         factors: &HashMap<FactorId, GaussianFactor<R>>,
         tolerance: Option<R>,
     ) -> Result<RepairWork, SolverError> {
+        if let Some(changed) = &mut self.changed {
+            changed.clear();
+        }
         if tolerance.is_some_and(|value| !(R::zero()..R::one()).contains(&value)) {
             return Err(SolverError::InvalidRankTolerance);
         }
@@ -141,7 +147,7 @@ impl<R: Real> Tree<R> {
 
     /// Repair after updating the index and rows, with existing block order unchanged.
     /// Seed all dirty live owners and new blocks. A changed tolerance requires
-    /// a rebuild and is rejected before mutation. On other errors, rebuild before use.
+    /// a rebuild and is rejected before changing the forest. On other errors, rebuild before use.
     pub(super) fn repair(
         &mut self,
         dirty: &[BlockId],
@@ -149,6 +155,9 @@ impl<R: Real> Tree<R> {
         factors: &HashMap<FactorId, GaussianFactor<R>>,
         tolerance: Option<R>,
     ) -> Result<RepairWork, SolverError> {
+        if let Some(changed) = &mut self.changed {
+            changed.clear();
+        }
         if tolerance != self.tolerance {
             return Err(SolverError::InvalidRankTolerance);
         }
@@ -256,6 +265,9 @@ impl<R: Real> Tree<R> {
             let node = self.nodes.get_mut(&id).expect("recomputed node");
             node.parent = parent;
             node.child_position = position;
+        }
+        if let Some(changed) = &mut self.changed {
+            changed.push(id);
         }
         Ok((old_parent, parent))
     }
@@ -412,7 +424,10 @@ mod tests {
         blocks.push(alignment);
         let tolerance = Some(1e-10);
         let mut repaired = Tree::default();
+        assert!(repaired.changed.is_none());
+        repaired.changed = Some(Vec::new());
         repaired.rebuild(&blocks, &index, &factors, tolerance)?;
+        assert_eq!(repaired.changed.as_deref(), Some(blocks.as_slice()));
         assert_eq!(repaired.tolerance(), tolerance);
 
         let removed = factor_id(count - 1);
@@ -427,6 +442,10 @@ mod tests {
         assert_eq!(work.nodes_rebuilt, 3);
         assert_eq!(work.max_separator_dof, 1);
         assert_eq!(work.max_front, 2);
+        assert_eq!(
+            repaired.changed.as_deref(),
+            Some(&[previous, tail, alignment][..])
+        );
         assert_eq!(repaired.nodes[&previous].parent, Some(alignment));
 
         let mut fresh = Tree::default();
