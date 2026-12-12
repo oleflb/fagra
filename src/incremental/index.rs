@@ -53,6 +53,10 @@ struct Incident {
 }
 
 impl GraphIndex {
+    pub(super) fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
     pub(super) fn block(&self, id: BlockId) -> Option<&IndexedBlock> {
         self.blocks.get(&id)
     }
