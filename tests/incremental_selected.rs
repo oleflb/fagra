@@ -1,0 +1,242 @@
+use faer::MatRef;
+use faer_ext::nalgebra::{Const, DefaultAllocator, SMatrix, SVector};
+use fagra::{
+    BlockId, DenseQr, EvaluationError, Factor, GaussNewton, IncrementalGaussNewton, Jacobian,
+    JacobianBlock, KeyError, LinearizationSink, Problem, SelectedSession, SolverError, StateKey,
+    StateStore, Tangent, TrackedProblem, Variable,
+};
+
+#[derive(Clone)]
+struct Point<const N: usize>(SVector<f64, N>);
+
+impl<const N: usize> Variable for Point<N> {
+    type Scalar = f64;
+    type Dim = Const<N>;
+    type Allocator = DefaultAllocator;
+
+    fn identity() -> Self {
+        Self(SVector::zeros())
+    }
+    fn compose(&self, other: &Self) -> Self {
+        Self(self.0 + other.0)
+    }
+    fn inverse(&self) -> Self {
+        Self(-self.0)
+    }
+    fn exp(delta: &Tangent<Self>) -> Self {
+        Self(*delta)
+    }
+    fn log(&self) -> Tangent<Self> {
+        self.0
+    }
+    fn adjoint(&self) -> Jacobian<Self> {
+        SMatrix::identity()
+    }
+    fn right_jacobian(_: &Tangent<Self>) -> Jacobian<Self> {
+        SMatrix::identity()
+    }
+    fn right_jacobian_inverse(_: &Tangent<Self>) -> Jacobian<Self> {
+        SMatrix::identity()
+    }
+}
+
+type Position = Point<1>;
+type Alignment = Point<2>;
+type Frame = StateKey<Position>;
+
+struct Reading {
+    previous: Option<Frame>,
+    current: Frame,
+    alignment: StateKey<Alignment>,
+    sample: usize,
+}
+
+impl Reading {
+    fn residual(&self, states: &States) -> Result<SVector<f64, 3>, KeyError> {
+        let current = states.get(self.current)?.0[0];
+        let predicted = match self.previous {
+            Some(previous) => states.get(previous)?.0[0] + 0.75,
+            None => 1.5,
+        };
+        let alignment = states.get(self.alignment)?.0;
+        let time = self.sample as f64;
+        Ok(SVector::<_, 3>::new(
+            current - predicted,
+            current + alignment[0] - 0.8 * time - (self.sample % 3) as f64,
+            -2.0 * current + alignment[1] + 1.6 * time - 1.0,
+        ))
+    }
+}
+
+impl Factor<States> for Reading {
+    type Scalar = f64;
+
+    fn visit_variables(&self, mut visit: impl FnMut(BlockId)) {
+        visit(self.current.block_id());
+        visit(self.alignment.block_id());
+        if let Some(previous) = self.previous {
+            visit(previous.block_id());
+        }
+    }
+    fn cost(&self, states: &States) -> Result<f64, EvaluationError> {
+        Ok(0.5 * self.residual(states)?.norm_squared())
+    }
+    fn linearize<L: LinearizationSink<Scalar = f64>>(
+        &self,
+        states: &States,
+        sink: &mut L,
+    ) -> Result<(), EvaluationError> {
+        let residual = self.residual(states)?;
+        let position_jacobian = SVector::<_, 3>::new(1.0, 1.0, -2.0);
+        let alignment_jacobian = SMatrix::<_, 3, 2>::new(0.0, 0.0, 1.0, 0.0, 0.0, 1.0);
+        let current = JacobianBlock::new(self.current, &position_jacobian);
+        let alignment = JacobianBlock::new(self.alignment, &alignment_jacobian);
+        if let Some(previous) = self.previous {
+            let previous_jacobian = SVector::<_, 3>::new(-1.0, 0.0, 0.0);
+            let previous = JacobianBlock::new(previous, &previous_jacobian);
+            sink.residual(&residual, &[current, alignment, previous])
+        } else {
+            sink.residual(&residual, &[current, alignment])
+        }
+    }
+}
+
+fagra::states! { States { positions: Position, alignments: Alignment } }
+fagra::factors! { Factors { readings: Reading } }
+
+type Graph = Problem<States, Factors>;
+type Session = SelectedSession<States, Factors>;
+
+fn near(error: f64, context: impl std::fmt::Display) {
+    assert!(error.abs() < 1e-8, "{context}: error {error}");
+}
+
+fn check_covariance(
+    session: &mut Session,
+    alignment: StateKey<Alignment>,
+    frame: Frame,
+    expected: MatRef<'_, f64>,
+) -> Result<(), SolverError> {
+    let view = session.joint_covariance_view(&[alignment.block_id(), frame.block_id()])?;
+    assert_eq!(view.blocks()[0].id, alignment.block_id());
+    assert_eq!(view.blocks()[1].offset, 2);
+    let cross = view.block(alignment, frame)?;
+    assert_eq!(cross.shape(), (2, 1));
+    near(cross[(0, 0)] - expected[(0, 2)], "typed cross covariance");
+    near((view.matrix() - expected).norm_max(), "joint covariance");
+    Ok(())
+}
+
+#[test]
+fn selected_window_preserves_full_history_through_retirement() -> Result<(), SolverError> {
+    let graph = TrackedProblem::new(Graph::new());
+    let mut session = Session::new(graph, IncrementalGaussNewton::new());
+    let mut full = Graph::new();
+    let alignment = session.add(Alignment::identity());
+    let full_alignment = full.add(Alignment::identity());
+    session.set_ordering_group(alignment, 1)?;
+    let mut batch = GaussNewton::new(DenseQr::default());
+    let mut frames = Vec::new();
+    const WINDOW: usize = 2;
+
+    for sample in 0..8 {
+        let previous = frames.last().copied();
+        let current = session.add(Position::identity());
+        let reference = full.add(Position::identity());
+        session.add_factor(Reading {
+            previous: previous.map(|(key, _)| key),
+            current,
+            alignment,
+            sample,
+        })?;
+        full.add_factor(Reading {
+            previous: previous.map(|(_, key)| key),
+            current: reference,
+            alignment: full_alignment,
+            sample,
+        })?;
+        let requested = [current.block_id(), alignment.block_id()];
+
+        assert!(matches!(session.estimate(alignment), Err(KeyError::Stale)));
+        assert!(matches!(
+            session.joint_covariance_view(&requested),
+            Err(SolverError::Key(KeyError::Stale))
+        ));
+        if sample >= WINDOW {
+            let (oldest, _) = frames[sample - WINDOW];
+            assert!(matches!(
+                session.retire_leaf(oldest.block_id()),
+                Err(SolverError::Key(KeyError::Stale))
+            ));
+        }
+        let work = session.update_selected(&Default::default(), &requested)?;
+        assert_eq!(work.rebuilt, sample == 0);
+        assert_eq!(work.blocks_solved, 2);
+        batch.solve_batch(&mut full, &Default::default())?;
+        let position_error = session.estimate(current)?.0 - full.get(reference)?.0;
+        let alignment_error = session.estimate(alignment)?.0 - full.get(full_alignment)?.0;
+        near(position_error.norm(), format_args!("position {sample}"));
+        near(alignment_error.norm(), format_args!("alignment {sample}"));
+        let expected = full.joint_covariance(&[full_alignment.block_id(), reference.block_id()])?;
+        check_covariance(&mut session, alignment, current, expected)?;
+
+        if sample >= WINDOW {
+            let (oldest, _) = frames[sample - WINDOW];
+            let retired = session.retire_leaf(oldest.block_id())?;
+            assert_eq!(retired.removed_states, 1);
+            assert_eq!(retired.separator_dof, 3);
+            assert_eq!(retired.absorbed_priors, usize::from(sample > WINDOW));
+            check_covariance(&mut session, alignment, current, expected)?;
+            assert!(matches!(session.estimate(oldest), Err(KeyError::Stale)));
+        }
+        if sample > WINDOW {
+            // The new position reuses the slot freed by the previous retirement.
+            let (reused, _) = frames[sample - WINDOW - 1];
+            assert_ne!(reused, current);
+            assert!(matches!(
+                session.set(reused, Position::identity()),
+                Err(KeyError::Stale)
+            ));
+        }
+        if let Some((previous, _)) = previous {
+            assert!(matches!(session.estimate(previous), Err(KeyError::Stale)));
+        }
+        frames.push((current, reference));
+    }
+
+    // Extraction must publish the unrequested survivor and hand off the accumulated prior.
+    let mut reduced = session
+        .try_into_problem()
+        .map_err(|(_, error)| error)?
+        .into_inner();
+    let live = &frames[frames.len() - WINDOW..];
+    let check_estimates = |reduced: &Graph, stage| -> Result<(), SolverError> {
+        let error = reduced.get(alignment)?.0 - full.get(full_alignment)?.0;
+        near(error.norm(), format_args!("{stage} alignment"));
+        for &(frame, reference) in live {
+            let error = reduced.get(frame)?.0 - full.get(reference)?.0;
+            near(error.norm(), format_args!("{stage} position"));
+        }
+        Ok(())
+    };
+    check_estimates(&reduced, "materialized")?;
+    for &(frame, _) in live {
+        reduced.set(frame, Position::identity())?;
+    }
+    reduced.set(alignment, Alignment::identity())?;
+    let report =
+        GaussNewton::new(DenseQr::default()).solve_batch(&mut reduced, &Default::default())?;
+    check_estimates(&reduced, "reconstructed")?;
+    let full_report = batch.solve_batch(&mut full, &Default::default())?;
+    near(report.final_cost - full_report.final_cost, "batch cost");
+    let [(first, full_first), (last, full_last)] = [live[0], live[1]];
+    let actual =
+        reduced.joint_covariance(&[alignment.block_id(), first.block_id(), last.block_id()])?;
+    let expected = full.joint_covariance(&[
+        full_alignment.block_id(),
+        full_first.block_id(),
+        full_last.block_id(),
+    ])?;
+    near((actual - expected).norm_max(), "reconstructed covariance");
+    Ok(())
+}
