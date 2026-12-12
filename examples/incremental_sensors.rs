@@ -329,3 +329,55 @@ fn main() -> Result<(), SolverError> {
     println!("frame latency (µs): p50={p50:.2} p95={p95:.2} p99={p99:.2} max={max:.2}");
     Ok(())
 }
+
+#[cfg(all(test, feature = "test-support"))]
+mod derivatives {
+    use super::*;
+    use fagra::testing::{
+        FactorProperty, TestFactor, TestStates, check_factor, proptest::prelude::*,
+    };
+
+    #[derive(Debug)]
+    struct Inertial([f64; 5], [f64; 5]);
+    impl TestFactor for Inertial {
+        type Factor<R: RealField + Copy> = Observation<R, 5>;
+        fn cases() -> impl Strategy<Value = Self> {
+            (any::<[i8; 5]>(), any::<[i8; 5]>()).prop_map(|(a, b)| {
+                Self(
+                    a.map(|v| f64::from(v) / 64.0),
+                    b.map(|v| f64::from(v) / 64.0),
+                )
+            })
+        }
+        fn build<R: RealField + Copy>(&self, states: &mut TestStates<R>) -> Observation<R, 5> {
+            Observation(
+                states.insert(Coordinates(SVector::from(self.0.map(convert)))),
+                states.insert(Coordinates(SVector::from(self.1.map(convert)))),
+                Reading::Inertial(Vector3::repeat(convert(0.1))),
+            )
+        }
+    }
+
+    #[derive(Debug)]
+    struct Relative<const N: usize>([f64; N], [f64; 5]);
+    impl<const N: usize> TestFactor for Relative<N> {
+        type Factor<R: RealField + Copy> = Observation<R, N>;
+        fn cases() -> impl Strategy<Value = Self> {
+            Inertial::cases().prop_map(|Inertial(a, b)| Self(std::array::from_fn(|i| a[i]), b))
+        }
+        fn build<R: RealField + Copy>(&self, states: &mut TestStates<R>) -> Observation<R, N> {
+            Observation(
+                states.insert(Coordinates(SVector::from(self.0.map(convert)))),
+                states.insert(Coordinates(SVector::from(self.1.map(convert)))),
+                Reading::Pose(Vector3::repeat(convert(0.2)), convert(2.0)),
+            )
+        }
+    }
+
+    #[test]
+    fn sensor_jacobians() {
+        check_factor::<Inertial, f64>(FactorProperty::Jacobians);
+        check_factor::<Relative<5>, f64>(FactorProperty::Jacobians);
+        check_factor::<Relative<3>, f64>(FactorProperty::Jacobians);
+    }
+}
