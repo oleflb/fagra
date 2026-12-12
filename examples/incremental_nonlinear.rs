@@ -1,17 +1,20 @@
 //! `cargo run --release --example incremental_nonlinear`
+//! Add `-- --selected` to compare full refresh with thresholded selected output.
+//! Both selected modes time the alignment read. Wildfire also times propagation
+//! and the oldest-pose read. Full reads alignment outside the timer.
 //!
 //! One Gauss–Newton step per frame on the same rolling 2-D localization problem.
-//! All modes publish the live window; Full refreshes every moved point.
+//! The default comparison publishes the live window; Full refreshes every moved point.
 //! Ranges to two elevated beacons constrain the position relative to a shared map offset.
 //! Every 23 frames a range outlier occurs; four frames later, clean ranges for that pose arrive.
-//! Errors use the newest estimate at each frame. Latency includes edits, update and
+//! Default-mode errors use the newest estimate. Latency includes edits, update and
 //! retirement, excluding input generation, warm-up, and statistics.
 
 use faer_ext::nalgebra::{Const, DefaultAllocator, Matrix2, Vector2};
 use fagra::{
-    BlockId, EvaluationError, Factor, IncrementalGaussNewton, IncrementalOptions, JacobianBlock,
-    LinearizationSink, Problem, Relinearization, SolverError, StateKey, StateStore, TrackedProblem,
-    Variable, WorkBudget,
+    BlockId, EvaluationError, Factor, HistoryWork, IncrementalGaussNewton, IncrementalOptions,
+    JacobianBlock, LinearizationSink, Problem, Relinearization, SelectedSession, SolverError,
+    StateKey, StateStore, TrackedProblem, Variable, WorkBudget,
 };
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -21,6 +24,7 @@ const FIRST_SAMPLE: usize = WINDOW + 3;
 const SAMPLES: usize = 1024;
 const DELAY: usize = 4;
 const THRESHOLD: f64 = 0.045;
+const WILDFIRE_CUTOFF: f64 = 0.01;
 const BUDGET: WorkBudget = WorkBudget {
     max_work: 1200,
     max_deferral: 2,
@@ -167,6 +171,38 @@ fn frame_input(frame: usize) -> Frame {
     }
 }
 
+impl Frame {
+    fn append<K>(
+        &self,
+        pose: StateKey<Position>,
+        alignment: StateKey<Position>,
+        live: &mut VecDeque<StateKey<Position>>,
+        mut add_factor: impl FnMut(Observation) -> Result<K, SolverError>,
+    ) -> Result<(), SolverError> {
+        let previous = live.back().copied();
+        add_factor(Observation {
+            pose,
+            reference: previous,
+            measurement: Measurement::Displacement(self.motion),
+            weight: if previous.is_some() { 2.5 } else { 10.0 },
+        })?;
+        let mut add_ranges = |pose, ranges, weight| {
+            add_factor(Observation {
+                pose,
+                reference: Some(alignment),
+                measurement: Measurement::Ranges(ranges),
+                weight,
+            })
+        };
+        add_ranges(pose, self.ranges, 1.0)?;
+        if let Some(ranges) = self.correction {
+            add_ranges(live[live.len() - DELAY], ranges, 4.0)?;
+        }
+        live.push_back(pose);
+        Ok(())
+    }
+}
+
 struct Run {
     graph: TrackedProblem<States, Factors>,
     solver: IncrementalGaussNewton<States>,
@@ -219,26 +255,9 @@ impl Run {
     ) -> Result<Vector2<f64>, SolverError> {
         let start = Instant::now();
         let pose = self.graph.add(Position(input.initial));
-        let previous = self.live.back().copied();
-        self.graph.add_factor(Observation {
-            pose,
-            reference: previous,
-            measurement: Measurement::Displacement(input.motion),
-            weight: if previous.is_some() { 2.5 } else { 10.0 },
+        input.append(pose, self.alignment, &mut self.live, |factor| {
+            self.graph.add_factor(factor)
         })?;
-        let mut add_ranges = |pose, ranges, weight| {
-            self.graph.add_factor(Observation {
-                pose,
-                reference: Some(self.alignment),
-                measurement: Measurement::Ranges(ranges),
-                weight,
-            })
-        };
-        add_ranges(pose, input.ranges, 1.0)?;
-        if let Some(ranges) = input.correction {
-            add_ranges(self.live[self.live.len() - DELAY], ranges, 4.0)?;
-        }
-        self.live.push_back(pose);
 
         let work = self.solver.update(&mut self.graph, &self.options)?;
         let estimate = self.graph.get(pose)?.0;
@@ -268,9 +287,7 @@ impl Run {
 impl Samples {
     fn report(&mut self, name: &str) {
         assert!(self.truth_squared.is_finite());
-        self.latency.sort_unstable();
-        let [p50, p95, p99] = [50_usize, 95, 99]
-            .map(|percent| self.latency[(SAMPLES * percent).div_ceil(100) - 1].as_secs_f64() * 1e6);
+        let [p50, p95, p99] = latency_percentiles(&mut self.latency);
         let rmse = |squared: f64| (squared / SAMPLES as f64).sqrt();
         println!(
             "{name},{:.5},{:.5},{:.5},{},{},{},{},{p50:.2},{p95:.2},{p99:.2}",
@@ -285,7 +302,157 @@ impl Samples {
     }
 }
 
+fn latency_percentiles(latency: &mut [Duration]) -> [f64; 3] {
+    latency.sort_unstable();
+    [50, 95, 99]
+        .map(|percent| latency[(latency.len() * percent).div_ceil(100) - 1].as_secs_f64() * 1e6)
+}
+
+struct Selected {
+    session: SelectedSession<States, Factors>,
+    live: VecDeque<StateKey<Position>>,
+    alignment: StateKey<Position>,
+}
+
+impl Selected {
+    fn new() -> Result<Self, SolverError> {
+        let graph = TrackedProblem::new(Problem::new());
+        let mut session = SelectedSession::new(graph, IncrementalGaussNewton::new());
+        let alignment = session.add(Position::identity());
+        session.set_ordering_group(alignment, 1)?;
+        session.set_relinearization_threshold(alignment, Vector2::repeat(THRESHOLD))?;
+        Ok(Self {
+            session,
+            live: VecDeque::with_capacity(WINDOW + 1),
+            alignment,
+        })
+    }
+
+    fn step(&mut self, input: &Frame) -> Result<StateKey<Position>, SolverError> {
+        let pose = self.session.add(Position(input.initial));
+        input.append(pose, self.alignment, &mut self.live, |factor| {
+            self.session.add_factor(factor)
+        })?;
+        let alignment = self.alignment;
+        let options = IncrementalOptions {
+            relinearization: Relinearization::Thresholds,
+            ..Default::default()
+        };
+        self.session
+            .update_selected(&options, &[pose.block_id(), alignment.block_id()])?;
+        if self.live.len() > WINDOW {
+            self.session.retire_leaf(self.live[0].block_id())?;
+            self.live.pop_front();
+        }
+        Ok(pose)
+    }
+
+    fn estimates(&self, pose: StateKey<Position>) -> Result<[Vector2<f64>; 2], SolverError> {
+        Ok([
+            self.session.estimate(pose)?.0,
+            self.session.estimate(self.alignment)?.0,
+        ])
+    }
+}
+
+#[derive(Default)]
+struct ErrorStats {
+    sum_squared: f64,
+    peak_squared: f64,
+}
+
+impl ErrorStats {
+    fn record(&mut self, difference: Vector2<f64>) {
+        let squared = difference.norm_squared();
+        self.sum_squared += squared;
+        self.peak_squared = self.peak_squared.max(squared);
+    }
+
+    fn csv(&self) -> String {
+        let rmse = (self.sum_squared / SAMPLES as f64).sqrt();
+        let peak = self.peak_squared.sqrt();
+        format!("{rmse:.6},{peak:.6}")
+    }
+}
+
+fn compare_selected() -> Result<(), SolverError> {
+    let mut full = Run::new(Relinearization::Full)?;
+    let mut selected = Selected::new()?;
+    let mut wildfire = Selected::new()?;
+    let mut reference = Selected::new()?;
+    let mut selected_latency = Vec::with_capacity(SAMPLES);
+    let mut wildfire_latency = Vec::with_capacity(SAMPLES);
+    let mut alignment_drift = ErrorStats::default();
+    let mut oldest_error = ErrorStats::default();
+    let mut history = HistoryWork::default();
+    for frame in 0..FIRST_SAMPLE + SAMPLES {
+        let input = frame_input(frame);
+        let measure = frame >= FIRST_SAMPLE;
+        full.step(&input, measure, None)?;
+
+        let start = Instant::now();
+        let newest = selected.step(&input)?;
+        let baseline = selected.estimates(newest)?;
+        let elapsed = start.elapsed();
+
+        let start = Instant::now();
+        let newest = wildfire.step(&input)?;
+        let work = wildfire.session.propagate_history(WILDFIRE_CUTOFF)?;
+        let oldest = wildfire.session.approximate_estimate(wildfire.live[0])?.0;
+        let with_wildfire = wildfire.estimates(newest)?;
+        let wildfire_elapsed = start.elapsed();
+
+        assert_eq!(baseline, with_wildfire, "selected frame {frame}");
+        reference.step(&input)?;
+        reference.session.propagate_history(0.0)?;
+        if measure {
+            selected_latency.push(elapsed);
+            wildfire_latency.push(wildfire_elapsed);
+            alignment_drift.record(baseline[1] - full.graph.get(full.alignment)?.0);
+            let exact = reference.session.approximate_estimate(reference.live[0])?.0;
+            oldest_error.record(oldest - exact);
+            history.blocks_visited += work.blocks_visited;
+            history.blocks_solved += work.blocks_solved;
+        }
+    }
+
+    let oldest_key = reference.live[0];
+    let zero_cutoff = reference.session.approximate_estimate(oldest_key)?.0;
+    // Materializing during the stream would change the next threshold refresh.
+    reference.session.materialize_all()?;
+    let materialized = reference.session.estimate(oldest_key)?.0;
+    assert_eq!(zero_cutoff, materialized, "final zero-cutoff oldest pose");
+
+    let alignment = alignment_drift.csv();
+    let oldest = oldest_error.csv();
+    println!(
+        "window={WINDOW} samples={SAMPLES} threshold_m={THRESHOLD} wildfire_cutoff_m={WILDFIRE_CUTOFF}"
+    );
+    println!(
+        "mode,alignment_rmse_vs_full_m,alignment_peak_vs_full_m,oldest_rmse_vs_same_model_m,oldest_peak_vs_same_model_m,history_visited,history_solved,p50_us,p95_us,p99_us"
+    );
+    let [full, selected, wildfire] = [
+        &mut full.samples.latency,
+        &mut selected_latency,
+        &mut wildfire_latency,
+    ]
+    .map(|latency| {
+        let [p50, p95, p99] = latency_percentiles(latency);
+        format!("{p50:.2},{p95:.2},{p99:.2}")
+    });
+    println!("full,0,0,,,0,0,{full}");
+    println!("selected,{alignment},,,0,0,{selected}");
+    println!(
+        "wildfire,{alignment},{oldest},{},{},{wildfire}",
+        history.blocks_visited, history.blocks_solved
+    );
+    Ok(())
+}
+
 fn main() -> Result<(), SolverError> {
+    if std::env::args_os().nth(1).as_deref() == Some("--selected".as_ref()) {
+        return compare_selected();
+    }
     use Relinearization::{Budgeted, Full, Thresholds};
     let mut full = Run::new(Full)?;
     let mut threshold = Run::new(Thresholds)?;

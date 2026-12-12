@@ -203,3 +203,21 @@ The other ten nonlinear cases had median paired changes from −2.29% to −0.01
 There was no broad slowdown on these warm synthetic workloads; one successful case was consistently about 1% slower. These timings do not cover cold solves, real datasets, or rolling updates.
 
 **Reproduce:** Build both revisions with `cargo test --locked --release --test optimizer --test levenberg_marquardt --no-run`. Alternate the resulting test executables between revisions under `taskset -c 2`, filtering `optimizer` to `thousand_dof_dense_solve` and `levenberg_marquardt` to `benchmark`, with `--exact --ignored --nocapture --test-threads=1`.
+
+## Nonlinear selected output with wildfire
+
+```sh
+cargo run --release --example incremental_nonlinear -- --selected
+```
+
+One release run on the nonlinear range stream above: a 10-pose window and 1,024 measured frames. Full refreshes every moved point and publishes the window. Both selected modes use the 45 mm per-coordinate relinearization threshold and publish the newest pose and alignment; those estimates matched exactly on every frame. Wildfire additionally propagates history at a 10 mm cutoff and reads the oldest surviving pose after retirement.
+
+| Mode | p50 / p95 / p99 (µs) | Alignment RMSE / peak vs Full (mm) | Oldest pose RMSE / peak vs same-model exact (mm) |
+|---|---:|---:|---:|
+| Full | 42.86 / 46.30 / 59.46 | 0 / 0 | — |
+| Selected | 12.74 / 17.23 / 19.25 | 0.247 / 0.247 | — |
+| Selected + wildfire | 13.88 / 19.00 / 20.66 | 0.247 / 0.247 | 7.045 / 20.110 |
+
+Wildfire visited 11,242 history fronts and backsolved 5,817 over the measured frames; visits include skipped fronts. The oldest-pose reference was a separate selected session propagating with cutoff zero outside the timers. Its final oldest estimate matched `materialize_all()` exactly. The cutoff applies to separator-coordinate changes and does not bound pose error.
+
+Latency covers edits, update, newest-pose read and retirement, plus propagation and the oldest-pose read in the wildfire mode. Only the selected modes include the alignment read. These fixed-order timings are from one synthetic run. Full and selected use different refresh policies, so their timings do not isolate publication cost.
