@@ -486,6 +486,22 @@ mod tests {
         RawKey { pool, local }
     }
 
+    fn scalar_factor(blocks: &[BlockId], rows: &[f64]) -> GaussianFactor<f64> {
+        GaussianFactor {
+            columns: blocks
+                .iter()
+                .enumerate()
+                .map(|(offset, &id)| Block {
+                    id,
+                    offset,
+                    width: 1,
+                })
+                .collect(),
+            rows: rows.to_vec(),
+            stride: blocks.len() + 1,
+        }
+    }
+
     #[test]
     fn rejects_invalid_block_lists_before_assembling() {
         let pool = PoolId::new();
@@ -499,6 +515,126 @@ mod tests {
             assert!(tree.rebuild(blocks, &index, &factors, None).is_err());
             assert!(tree.nodes.is_empty());
         }
+    }
+
+    #[test]
+    fn screens_cross_front_rank_and_recovers_after_leaf_replacement() -> Result<(), SolverError> {
+        let pool = PoolId::new();
+        let [x, y] = [0, 1].map(|slot| BlockId(key(pool, slot)));
+        let [coupled, support, replacement] = [2, 3, 4].map(|slot| FactorId(key(pool, slot)));
+        let mut index = GraphIndex::default();
+        assert!(index.register_block(x, 1, (0, 0)));
+        assert!(index.register_block(y, 1, (0, 1)));
+        index.register_factor(coupled, [x, y])?;
+        let mut factors = HashMap::from([(
+            coupled,
+            scalar_factor(&[x, y], &[1., 1., 0., 0., 1e-10, -2e-10]),
+        )]);
+        let mut tree = Tree::default();
+        let tolerance = Some(1e-6);
+        tree.rebuild(&[x, y], &index, &factors, Some(0.))?;
+        assert_eq!(tree.nodes[&x].parent, Some(y));
+        assert!(tree.nodes[&x].projection_slots.is_empty());
+        assert!(tree.nodes[&y].projections.total(1).is_empty());
+        assert!(matches!(
+            tree.rebuild(&[x, y], &index, &factors, tolerance),
+            Err(SolverError::LinearSolveFailed)
+        ));
+
+        index.register_factor(support, [y])?;
+        factors.insert(support, scalar_factor(&[y], &[1e-3, -2e-3]));
+        tree.rebuild(&[x, y], &index, &factors, tolerance)?;
+        let (_, message, _) = tree.leaf_message(x)?;
+        factors.insert(
+            replacement,
+            scalar_factor(&[y], &[message[(0, 0)], message[(0, 1)]]),
+        );
+        tree.detach_leaf(x);
+        index.remove_factor(coupled)?;
+        factors.remove(&coupled);
+        assert!(index.remove_block(x));
+        index.register_factor(replacement, [y])?;
+        index.remove_factor(support)?;
+        factors.remove(&support);
+
+        tree.repair(&[y], &index, &factors, tolerance)?;
+        let mut delta = [0.];
+        tree.nodes[&y].front.solve(&[], &mut delta)?;
+        assert!((delta[0] - 2.).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn screens_large_column_norms_after_removing_contributors() -> Result<(), SolverError> {
+        let pool = PoolId::new();
+        let [x, z, y] = [0, 1, 2].map(|slot| BlockId(key(pool, slot)));
+        let [xy, zy, support] = [3, 4, 5].map(|slot| FactorId(key(pool, slot)));
+        let mut index = GraphIndex::default();
+        for (order, id) in [x, z, y].into_iter().enumerate() {
+            assert!(index.register_block(id, 1, (0, order as u64)));
+        }
+        let mut factors = HashMap::new();
+        // The two projections give y a column norm larger than f64::MAX.
+        for (id, dependencies, rows) in [
+            (xy, &[x, y][..], &[1e306, 1.3e308, 0.][..]),
+            (zy, &[z, y][..], &[1e306, 1.3e308, 0.][..]),
+            (support, &[y][..], &[1.6e302, 0.][..]),
+        ] {
+            index.register_factor(id, dependencies.iter().copied())?;
+            factors.insert(id, scalar_factor(dependencies, rows));
+        }
+
+        let tolerance = Some(1e-6);
+        let mut tree = Tree::default();
+        // Between the thresholds for one projection and the two combined.
+        assert!(matches!(
+            tree.rebuild(&[x, z, y], &index, &factors, tolerance),
+            Err(SolverError::LinearSolveFailed)
+        ));
+        factors.insert(support, scalar_factor(&[y], &[1e306, 0.]));
+        tree.rebuild(&[x, z, y], &index, &factors, tolerance)?;
+        for (leaf, factor) in [(x, xy), (z, zy)] {
+            assert_eq!(tree.leaf_message(leaf)?.1.nrows(), 0);
+            tree.detach_leaf(leaf);
+            index.remove_factor(factor)?;
+            factors.remove(&factor);
+            assert!(index.remove_block(leaf));
+            factors.get_mut(&support).expect("support factor").rows[0] = 1e300;
+            let result = tree.repair(&[y], &index, &factors, tolerance);
+            if leaf == x {
+                assert!(matches!(result, Err(SolverError::LinearSolveFailed)));
+                factors.insert(support, scalar_factor(&[y], &[1.6e302, 0.]));
+                tree.rebuild(&[z, y], &index, &factors, tolerance)?;
+            } else {
+                result?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn screens_rank_at_subnormal_tolerance() -> Result<(), SolverError> {
+        let pool = PoolId::new();
+        let [x, y] = [0, 1].map(|slot| BlockId(key(pool, slot)));
+        let [coupled, support] = [2, 3].map(|slot| FactorId(key(pool, slot)));
+        let mut index = GraphIndex::default();
+        assert!(index.register_block(x, 1, (0, 0)));
+        assert!(index.register_block(y, 1, (0, 1)));
+        index.register_factor(coupled, [x, y])?;
+        index.register_factor(support, [y])?;
+        let mut factors = HashMap::from([
+            (coupled, scalar_factor(&[x, y], &[1., 1e200, 0.])),
+            (support, scalar_factor(&[y], &[6e-124, 0.])),
+        ]);
+        let tolerance = Some(f64::from_bits(1));
+        let mut tree = Tree::default();
+        tree.rebuild(&[x, y], &index, &factors, tolerance)?;
+        factors.insert(support, scalar_factor(&[y], &[4e-124, 0.]));
+        assert!(matches!(
+            tree.repair(&[y], &index, &factors, tolerance),
+            Err(SolverError::LinearSolveFailed)
+        ));
+        Ok(())
     }
 
     #[test]
@@ -517,23 +653,7 @@ mod tests {
         let mut register = |slot, dependencies: &[BlockId], row: &[f64]| {
             let id = factor_id(slot);
             index.register_factor(id, dependencies.iter().copied())?;
-            let columns = dependencies
-                .iter()
-                .enumerate()
-                .map(|(offset, &id)| Block {
-                    id,
-                    offset,
-                    width: 1,
-                })
-                .collect();
-            factors.insert(
-                id,
-                GaussianFactor {
-                    columns,
-                    rows: row.to_vec(),
-                    stride: row.len(),
-                },
-            );
+            factors.insert(id, scalar_factor(dependencies, row));
             Ok::<_, SolverError>(())
         };
         register(0, &blocks[..1], &[1., 0.])?;
@@ -603,21 +723,10 @@ mod tests {
         }
         let id = FactorId(key(pool, 3));
         index.register_factor(id, [alignment, x, y])?;
-        let column = |(offset, id)| Block {
-            id,
-            offset,
-            width: 1,
-        };
-        let columns = Vec::from([(0, alignment), (1, x), (2, y)].map(column));
-        let rows = vec![
+        let rows = [
             0., 1., 0., -2., 0., 1., 0., -4., 0., -1., 1., -2., 1., -1., 0., -4.,
         ];
-        let factor = GaussianFactor {
-            columns,
-            rows,
-            stride: 4,
-        };
-        let factors = HashMap::from([(id, factor)]);
+        let factors = HashMap::from([(id, scalar_factor(&[alignment, x, y], &rows))]);
         let mut tree = Tree::<f64>::default();
         let work = tree.rebuild(&[x, y, alignment], &index, &factors, None)?;
         assert_eq!(work.nodes_rebuilt, 3);
