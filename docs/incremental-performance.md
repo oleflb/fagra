@@ -221,3 +221,39 @@ One release run on the nonlinear range stream above: a 10-pose window and 1,024 
 Wildfire visited 11,242 history fronts and backsolved 5,817 over the measured frames; visits include skipped fronts. The oldest-pose reference was a separate selected session propagating with cutoff zero outside the timers. Its final oldest estimate matched `materialize_all()` exactly. The cutoff applies to separator-coordinate changes and does not bound pose error.
 
 Latency covers edits, update, newest-pose read and retirement, plus propagation and the oldest-pose read in the wildfire mode. Only the selected modes include the alignment read. These fixed-order timings are from one synthetic run. Full and selected use different refresh policies, so their timings do not isolate publication cost.
+
+## Selected profile: scatter offsets vs. identity charts
+
+Profiled release `incremental 20 4 10000 selected` at `6fe6c707`, before the rank-screening and prior-anchor indexing changes, on the Ryzen host above pinned to CPU 2. `perf record` sampled user cycles; a release build with frame pointers and line tables attributed assembly call sites. Front elimination including QR accounted for about 47% of cycles. Pre-QR assembly accounted for about 9%, including 3.1% for the metadata pass (input iteration and validation included) and 0.8% for scatter-offset lookup. Eliminating both latter costs would save about 4% at perfect reuse. Here, each append adds a front, changes the previous tail's separator, and replaces the alignment root's child. The root's alignment offset stays zero, and unchanged interior fronts already skip repair. A structural cache therefore has little to reuse in this workload.
+
+On the same revision, a prototype copied the prior Jacobian block directly when the validated inverse chart Jacobian was exactly identity. Other charts still used matrix multiplication. Ten pairs of ordinary release runs alternated which variant ran first. Times are medians of the per-run interval-median summaries.
+
+| Phase | Existing (µs) | Identity fast path (µs) |
+|---|---:|---:|
+| Retirement | 4.90 | 3.61 |
+| Total frame | 33.66 | 32.52 |
+
+Median paired savings were 26.6% for retirement and 3.4% for the total frame (2.8–4.1% across pairs); the median paired reduction in user cycles was 3.35%. The scatter-cache estimate is an optimistic upper bound on sampled user cycles because validation may still be necessary. These results cover a single synthetic linear workload and the pre-rank-screening, pre-indexing revision. The comparison did not cover fixed-topology nonlinear relinearization.
+
+## Final combined solver snapshot
+
+Release build of `b23ab25` with cross-front rank screening, before the final comparison change for subnormal tolerances. Four visual observations per frame, one run per window and mode, pinned to CPU 4 with a concurrent `incremental_nonlinear --selected` run on CPU 2. Run `target/release/examples/incremental WINDOW 4 1024 selected` for latency and `target/release/examples/incremental WINDOW 4 10240 selected-alloc` for allocation counts, both with `taskset -c 4`.
+
+| Window | Total frame median / p95 / p99 / max (µs) | Selected user CPU (ms) | Allocation calls, first three 1,024-frame intervals | Max calls/frame |
+|---:|---:|---:|---:|---:|
+| 2 | 70.773 / 73.649 / 75.533 / 87.445 | 75.552 | 0 / 0 / 1 | 1 |
+| 5 | 50.635 / 53.180 / 56.617 / 87.895 | 54.642 | 2 / 0 / 0 | 1 |
+| 10 | 50.776 / 52.779 / 54.633 / 85.932 | 55.552 | 0 / 0 / 0 | 0 |
+| 20 | 51.227 / 55.124 / 56.977 / 81.404 | 55.923 | 5 / 0 / 0 | 2 |
+| 50 | 50.986 / 54.653 / 57.137 / 88.918 | 56.260 | 5 / 0 / 0 | 1 |
+| 100 | 51.397 / 55.575 / 57.919 / 113.595 | 57.067 | 4 / 1 / 0 | 1 |
+
+Total frame latency covers measured frames from append through retirement. User CPU is for the whole `selected` process, including startup, the reference check, window fill, warm-up, and reporting. All windows recorded zero current-thread allocation calls from frame 3,073 through 10,240.
+
+Both modes reported zero full rebuilds. Per-frame update maxima were five factors linearized, ten dependencies visited, three nodes rebuilt, and two blocks solved (18 separator DOF, 33 front DOF). Rank screening maintains a tree of projected column norms for the shared alignment separator: each changed contribution updates a path logarithmic in the number of projection slots, without rescanning all contributing fronts.
+
+## Planar sensor example
+
+`cargo run --release --example incremental_sensors` simulates body-frame inertial increments and leg odometry, plus camera poses every third frame arriving four frames late. It retains 12 navigation states and a shared alignment. One unpinned run on the same host measured 4,096 frames with thresholded selected output. Frame latency from graph edits through retirement was 23.52 / 36.49 / 53.78 / 212.54 µs (median / p95 / p99 / maximum), pooling frames with and without camera arrivals.
+
+There were 1,371 delayed camera updates including warm-up. Excluding warm-up, the solver relinearized 4,001 blocks. Newest-state RMSE was 0.0546 m for position, 0.0190 m/s for velocity and 0.0171 rad for yaw. Alignment moved at most 0.0006 m and 0.0002 rad from the first measured estimate, but its final error against truth was 0.0358 m and 0.0087 rad. Low drift alone does not establish accuracy. The generator uses the same measurement equations as the factors with deterministic periodic noise, so these results do not establish statistical consistency or performance on robot hardware.

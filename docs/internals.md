@@ -70,8 +70,8 @@ construction, evaluation, and destruction may have their own allocations.
 Batch payloads remain contiguous within each batch, alongside their local keys.
 A family-wide generational directory, also backed by `DensePool`, maps each
 factor identity to a stable batch slot and dense payload position. Removing a
-payload repairs its moved sibling's directory entry. Empty models stay reusable;
-there is currently no public batch-removal operation.
+payload repairs its moved sibling's directory entry. Empty models stay reusable
+until `remove_batch` explicitly retires them.
 
 Internal pool methods provide reservation, insertion, checked access/removal,
 and live iteration. Batch pools additionally expose models and borrowed selections.
@@ -81,10 +81,9 @@ remaining length and `as_slice()` access are O(1), with no allocation.
 
 Solver insertion validates dependencies before publishing a factor, including
 shared batch inputs. This currently uses state visitors: O(state families) per
-dependency at edit time. A pool-routing index can replace this if insertion
-throughput warrants it; the checked state-read path stays O(1). There is no
-numerical cache or persistent incidence index yet. Public state deletion is
-reserved for graph-aware operations so it cannot leave dangling dependencies.
+dependency at edit time. The checked state-read path stays O(1). The incremental
+solver builds its own numerical cache and incidence index. Public state deletion
+goes through graph-aware operations that remove incident factors.
 
 ## Traversal contract
 
@@ -298,8 +297,61 @@ record successful edits; read-only dereferencing exposes estimate and factor-cos
 queries. No mutable dereferencing is provided. Sealed batch dispatch invalidates
 tracking before invoking the optimizer, so errors after accepted iterations cannot
 leave a valid-looking stale cache. Ordinary batch dispatch has no tracking work.
-Incremental factorization, journal consumption, and cache revision protocols are
-not implemented in this ownership refactor.
+
+### Incremental Gauss–Newton
+
+- **Stamps.** `IncrementalGaussNewton` replays the journal only when its last
+  model stamp matches the graph's acknowledgement. A successful update takes
+  one GN step, clears pending edits, and issues a fresh stamp even without edits.
+  Cached queries require an empty journal. Numerical update failure leaves edits
+  pending and invalidates the stamp; retry a selected session only after
+  `SelectedSession::restart_from_published`. A missing or mismatched stamp,
+  `Rebuild`, or changed rank tolerance rebuilds from published values. Materialize
+  a current selected model before a rebuild to preserve unpublished estimates.
+- **Order and checkpoints.** Eliminate by `(group, insertion sequence)`, lowest
+  first. Tracking seeds sequence from schema and dense pool order, then numbers
+  additions across pools. A group change invalidates the solver stamp. Full
+  tracked checkpoints preserve sequence; restoring a plain graph checkpoint
+  rebases it. Successful state-only and full restores request a rebuild.
+  Checkpoints carry no incremental model or solver settings.
+- **Incidence and ownership.** Cached `[J | r]` rows are keyed by `FactorId`.
+  The index links factors (including batch payloads and priors) to incident
+  blocks in both directions. The earliest dependency owns the rows; factors with
+  no dependencies have no owner. Replay coalesces edits and refreshes incident
+  factors when a point is recentered or reset. Keyed invalidation refreshes rows
+  with unchanged dependencies. Selected payloads share one evaluation per batch.
+- **Charts.** The solver keeps typed, cloned points `theta` aligned with each
+  state's dense slot. Replay evaluates against the original schema
+  with point values swapped in under a guard. The model uses right increments
+  `x = theta.compose(Exp(delta))`; publication retracts solved deltas and leaves
+  the points in place until the refresh policy recenters them.
+- **Dirty fronts and selected covariance.** Each block's dense QR front combines
+  owned rows with child messages, retaining a conditional and a compressed
+  separator message for the earliest separator block (its parent). Rank checks
+  combine current column norms with retained norms of earlier column projections.
+  Repair starts at dirty owners and new blocks, then follows old and new parents
+  in order. Selected updates backsolve ancestor paths and publish only requested
+  estimates. Undamped cached covariance uses the same paths and separate scratch:
+  solve `Rᵀ Y = E` with transposed right-Jacobian blocks in `E`, and return `YᵀY`
+  in request order in the solved estimates' right-tangent charts. The query
+  evaluates no factors and leaves publication and refresh eligibility unchanged.
+- **Leaf transfer.** A current leaf must own every incident factor. Retirement
+  replaces nonempty separator rows at the parent with a graph prior anchored at
+  the cached points, keeping surviving fronts current. It always transfers the
+  front's irreducible cost. An empty message with at most one separator block
+  needs no prior. Non-leaves and empty messages spanning multiple separator
+  blocks require bulk marginalization, which requests a rebuild.
+- **History and budget.** `Full` recovers any missing previous deltas and
+  refreshes every moved point. `Thresholds` checks only the last estimate solve,
+  including ancestors. `Budgeted` also backsolves previously deferred points
+  and estimates refresh work before replay: cached row entries per distinct factor
+  plus the cube of each distinct affected front's width. `max_deferral` can force
+  an overrun. Edits, rebuilds and requested solves bypass this budget, which
+  limits estimated optional work and gives no latency bound.
+  Optional wildfire history is separate: it always solves dirty fronts and can
+  skip others within an absolute separator-drift cutoff, which gives no estimate
+  error bound. First use, a changed cutoff, a rebuild, or a skipped propagation
+  requires a full history solve. History does not affect exact queries.
 
 ### Bipartite Schur backend
 
@@ -337,11 +389,12 @@ Dense-SVD retry tests, including unused blocks, cover the initialization workaro
 
 ### Nonlinear traversal
 
-Each optimization call rebuilds ordering and dependency metadata using retained
-vectors and maps. This handles graph edits and reusing one method across unrelated
-graphs without stale caches. State schema declaration order and each pool's dense
-order determine scalar offsets; all stored states contribute `Dim::DIM` coordinates.
-No-variable problems return their evaluated cost without a linear solve.
+Each batch optimization call rebuilds ordering and dependency metadata using
+retained vectors and maps. This handles graph edits and reusing one method across
+unrelated graphs without stale caches. State schema declaration order and each
+pool's dense order determine scalar offsets; all stored states contribute
+`Dim::DIM` coordinates. No-variable problems return their evaluated cost without a
+linear solve.
 
 GN then uses ordinary library visitor implementations:
 
@@ -383,7 +436,7 @@ documented on `OptimizeOptions`; failures preserve previously accepted iteration
 
 ## Square-root marginalization
 
-`Solver::marginalize(&[BlockId])` jointly removes exactly the caller-selected
+`Problem::marginalize(&[BlockId])` jointly removes exactly the caller-selected
 states. IDs come from `StateKey::block_id`, so a selection can contain different
 variable types. Duplicates are ignored; empty selections do nothing. Invalid
 keys and numerical/evaluation errors leave the graph unchanged.
@@ -392,8 +445,9 @@ The solver collects only incident factors and incident old marginal priors.
 Retained-only factors are not absorbed. Batch payloads are temporarily packed
 into a contiguous selection, allowing one shared linearization per affected
 batch. A guard restores payload order on success, error, or evaluator panic;
-surviving handles retain their identities. After numerical work succeeds, the
-solver publishes the replacement prior and removes absorbed factors and states.
+surviving handles retain their identities. The solver stages the replacement
+prior and its anchors, removes absorbed factors and priors and the selected
+states, then commits the constant cost.
 As with other storage edits, user destructors must not panic during publication.
 Empty batch models remain alive until `remove_batch` explicitly retires them.
 
@@ -427,7 +481,7 @@ cost stopping excludes it so old irreducible cost does not mask active progress.
 The default optimizer still uses normal equations; use DenseQr or LSMR to avoid them during
 optimization as well as marginalization.
 
-The first implementation scans graph metadata and forms one dense affected front.
+Bulk marginalization scans graph metadata and forms one dense affected front.
 For `m` incident residual rows and `n` affected coordinates, assembly uses O(mn)
 storage; separator storage is O(s²). Planning sets/layouts, emission bookkeeping,
 batch swap logs, and numerical buffers retain capacity. Removed and failed pending
@@ -445,7 +499,3 @@ an end-to-end guarantee. Retained buffers are released when the solver is droppe
 Tests count allocations for ordinary/batched windows, changing prior shapes,
 empty separators, and pending-prior failure/retry. See
 [measured performance](marginalization-performance.md).
-
-There is no incidence index, sparse-front
-ordering, or incremental relinearization cache. Those are the next performance
-steps for large windows; elapsed history is not retained as raw factors.

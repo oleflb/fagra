@@ -214,6 +214,10 @@ history solve. The pass never publishes to the graph or changes exact queries.
 [The rolling example](examples/incremental.rs) defaults to batch `DenseQr` with
 fresh covariance. Run `cargo run --release --example incremental -- 10 4 100 selected`
 for [selected updates, cached covariance, and leaf retirement](examples/incremental/selected.rs).
+Use [the nonlinear range example](examples/incremental_nonlinear.rs) to compare
+refresh policies, or pass `-- --selected` to measure historical approximation error.
+The [planar sensor example](examples/incremental_sensors.rs) combines inertial
+increments, leg odometry and delayed camera observations with mixed-unit thresholds.
 See [rolling performance measurements](docs/incremental-performance.md) for the workload and limits.
 
 ## Quick start: one scalar and one prior
