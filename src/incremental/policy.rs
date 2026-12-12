@@ -83,6 +83,37 @@ impl<R: Real> ThresholdPolicy<R> {
         Ok(())
     }
 
+    /// Replace `selected` with qualifying blocks in candidate order.
+    /// The caller omits resets and chooses which blocks to inspect. On error, `selected` is empty.
+    pub(super) fn select_relinearization<'a>(
+        &self,
+        mode: Relinearization,
+        candidates: impl IntoIterator<Item = (BlockId, usize, &'a [R])>,
+        selected: &mut Vec<BlockId>,
+    ) -> Result<(), SolverError>
+    where
+        R: 'a,
+    {
+        selected.clear();
+        let mut candidates = candidates.into_iter();
+        let result = candidates.try_for_each(|(block, width, delta)| {
+            let refresh = match mode {
+                Relinearization::Full => {
+                    validate_displacement(width, delta)?;
+                    delta.iter().any(|&value| value != R::zero())
+                }
+                Relinearization::Thresholds => {
+                    self.normalized_displacement(block, width, delta)? >= R::one()
+                }
+            };
+            if refresh {
+                selected.push(block);
+            }
+            Ok(())
+        });
+        result.inspect_err(|_| selected.clear())
+    }
+
     /// Maximum absolute displacement divided by the corresponding limit.
     /// With no limits, return zero for an unchanged point and infinity for any motion.
     pub(super) fn normalized_displacement(
@@ -91,12 +122,10 @@ impl<R: Real> ThresholdPolicy<R> {
         width: usize,
         delta: &[R],
     ) -> Result<R, SolverError> {
+        validate_displacement(width, delta)?;
         let limits = self.thresholds.get(&block.0.pool);
-        if delta.len() != width || limits.is_some_and(|limits| limits.len() != width) {
+        if limits.is_some_and(|limits| limits.len() != width) {
             return Err(EvaluationError::DimensionMismatch.into());
-        }
-        if delta.iter().any(|value| !value.is_finite()) {
-            return Err(EvaluationError::InvalidEvaluation.into());
         }
         let Some(limits) = limits else {
             let moved = delta.iter().any(|&value| value != R::zero());
@@ -107,6 +136,16 @@ impl<R: Real> ThresholdPolicy<R> {
             max(&worst, &(value.abs() / limit))
         }))
     }
+}
+
+fn validate_displacement<R: Real>(width: usize, delta: &[R]) -> Result<(), SolverError> {
+    if delta.len() != width {
+        return Err(EvaluationError::DimensionMismatch.into());
+    }
+    if delta.iter().any(|value| !value.is_finite()) {
+        return Err(EvaluationError::InvalidEvaluation.into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -144,6 +183,45 @@ mod tests {
         assert_eq!(policy.normalized_displacement(id, 1, &[-0.0])?, 0.0);
         let score = policy.normalized_displacement(id, 1, &[f64::MIN_POSITIVE])?;
         assert_eq!(score, f64::INFINITY);
+        Ok(())
+    }
+
+    #[test]
+    fn selects_only_eligible_supplied_motion_in_order() -> Result<(), SolverError> {
+        type Value = Vector<2>;
+        crate::states! { States { values: Value, other: Vector<1> } }
+        crate::factors! { Factors {} }
+        let mut graph = TrackedProblem::new(Problem::<States, Factors>::new());
+        let sample = graph.add(Value::identity());
+        let mut policy = ThresholdPolicy::default();
+        policy.set_threshold(&graph, sample, Value::tangent_from_slice(&[8.0, 0.125]))?;
+        let below = sample.block_id();
+        let boundary = graph.add(Value::identity()).block_id();
+        let still = graph.add(Value::identity()).block_id();
+        let unset = graph.add(Vector::<1>::identity()).block_id();
+        let candidates: [(BlockId, usize, &[f64]); 4] = [
+            (below, 2, &[4.0, -0.0625]),
+            (still, 2, &[0.0, -0.0]),
+            (unset, 1, &[f64::MIN_POSITIVE]),
+            (boundary, 2, &[0.0, -0.125]),
+        ];
+        let mut selected = vec![still];
+        policy.select_relinearization(Relinearization::Thresholds, candidates, &mut selected)?;
+        assert_eq!(selected, [unset, boundary]);
+        policy.select_relinearization(Relinearization::Full, candidates, &mut selected)?;
+        assert_eq!(selected, [below, unset, boundary]);
+
+        for mode in [Relinearization::Full, Relinearization::Thresholds] {
+            for invalid in [&[][..], &[f64::NAN][..]] {
+                let result = policy.select_relinearization(
+                    mode,
+                    [candidates[2], (unset, 1, invalid)],
+                    &mut selected,
+                );
+                assert!(result.is_err());
+                assert!(selected.is_empty());
+            }
+        }
         Ok(())
     }
 
