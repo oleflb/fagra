@@ -2,9 +2,9 @@
 
 ## Method
 
-- 2026-12-12, AMD Ryzen AI 9 HX PRO 370, Linux 7.3.6 x86-64. Runs executed serially with `taskset -c 4 target/release/examples/incremental WINDOW VISUAL STEPS MODE`.
+- 2026-12-12, AMD Ryzen AI 9 HX PRO 370, Linux 7.3.6 x86-64. Baseline runs executed serially with `taskset -c 4 target/release/examples/incremental WINDOW VISUAL STEPS MODE`.
   CPU 4 shares a core with CPU 16; the governor was `powersave` and boost was enabled. Host flags include FMA, AVX, AVX2, and AVX-512F/DQ/BW/VL.
-- Existing release executable, rustc 1.100.1, faer 0.24.4 with sequential kernels. The example's Cargo fingerprint records `-C link-arg=-fuse-ld=/usr/bin/mold` and no `target-cpu` or `target-feature` override.
+- Baseline release executable: rustc 1.100.1, faer 0.24.4 with sequential kernels. The example's Cargo fingerprint records `-fuse-ld` selecting mold and no `target-cpu` or `target-feature` override.
   Binary SHA-256: `5c6856df3afe9922f3c7606bed9654338c47976c8b14fde136820e3bc10350cc`.
 - Deterministic linear `f64` workload: one 15-DOF navigation state and motion factor per frame, plus the requested number of 3-row visual observations in a persistent batch sharing a 3-DOF alignment state. The window is the number of navigation states retained after retirement.
 - Each process runs a six-frame reference check, fills the window, and runs three complete warm-up frames before sampling. The measured frame appends the state and factors, updates estimates, queries joint covariance of the newest state and alignment, then retires the oldest state. The driver checks one covariance entry against the analytic variance at each reporting boundary.
@@ -92,7 +92,7 @@ Window   Factors linearized   Nodes rebuilt   Blocks solved
 
 Every measured interval had zero full rebuilds, zero blocks relinearized, and zero prior blocks backsolved. The maximum previous-model blocks left unchecked by thresholding at windows 2/5/10/20/50/100 was 1/4/9/19/49/99 for every visual count. These counters cover the update; they do not count covariance or retirement work. Batch did not emit work counters.
 
-## Selected allocation settling
+## Selected allocation settling before row reuse
 
 Four visuals, 4,096 untimed frames per window. Each interval shows **total calls / max calls in one frame**. The counter covers current-thread `alloc`, `alloc_zeroed`, and `realloc` across the complete measured frame; it excludes deallocations, warm-up, and reporting. Batch allocations were not measured.
 
@@ -107,11 +107,23 @@ Four visuals, 4,096 untimed frames per window. Each interval shows **total calls
 
 The first observed zero-call interval began at step 1,025 for windows 2–20, 2,049 for window 50, and 3,073 for window 100. Interval totals do not identify the exact last allocating frame or measure allocation bytes.
 
+## Selected allocations with bounded row reuse
+
+Four untimed runs per version pinned to CPU 22 at window 5 with four visuals recorded 25–26 calls each before size-matched row reuse and two each with the initial reuse implementation. Each run covered 10,000 measured frames; all calls occurred within the first 1,024.
+
+With bounded row reuse, a release build of `90ebaf1` plus pending initial anchor indexing ran once per window using `taskset -c 4 target/release/examples/incremental WINDOW 4 10240 selected-alloc`. Counts cover the same complete measured frame as above.
+
+| Window | Calls in frames 1–1,024 | Calls in frames 1,025–10,240 | Max calls per frame |
+|---:|---:|---:|---:|
+| 5 | 2 | 0 | 1 |
+| 20 | 4 | 0 | 1 |
+| 100 | 5 | 0 | 1 |
+
 ## Selected heap usage before row reuse optimization
 
 These runs predate size-matched reuse of cached factor row buffers. The temporary source snapshot was verified against `bb752ef` plus in-progress budgeted-refresh changes; the benchmark used threshold relinearization.
 
-Five untimed release runs per window, with four visuals. A Rust global allocator wrapper tracked successful requested bytes. Peak and retained live bytes subtract the baseline taken after the reference check, immediately before graph creation. Frame 0 is after window fill and three warm-up frames; later checkpoints are after retirement. Cumulative allocated bytes include only post-warm-up requests. A realloc contributes its full new size to that total and only its size change to live bytes.
+Five untimed release runs per window, with four visuals. A Rust global allocator wrapper tracked successful requested bytes. Peak and retained live bytes subtract the baseline taken after the reference check, immediately before graph creation. Frame 0 is after window fill and three warm-up frames, both included in the peak; later checkpoints are after retirement. Cumulative allocated bytes include only post-warm-up requests. A realloc contributes its full new size to that total and only its size change to live bytes.
 
 | Window | Post-warm-up frames | Peak live bytes | Retained live bytes | Cumulative allocated bytes |
 |---:|---:|---:|---:|---:|
@@ -131,7 +143,7 @@ Ranges are observed minima and maxima. Dropping the workload returned live bytes
 
 - At four visuals, batch/selected total median ratios were 2.7×, 10×, 31× and 145× for windows 2–20. The ratios at 50 and 100 (roughly 930× and 11,500×) are exploratory: only five batch samples versus 1,024 selected. These compare complete frame paths, including separate fresh covariance in batch mode and different retirement methods.
 - Selected total medians increased from 31.039 to 111.060 µs at window 10 as visuals went from 0 to 32. At four visuals, medians ranged from 49.404 to 104.127 µs despite matching reported numerical work maxima across windows.
-- Single runs on one host. CPU frequency, scheduling, and sibling contention were not controlled; the selected maximum reached 8.744 ms at window 50 with no visuals. The batch p95 and p99 at windows 50 and 100 are both the maximum of five frames.
+- Selected and batch latency use one run per configuration on one host. CPU frequency, scheduling, and sibling contention were not controlled; the selected maximum reached 8.744 ms at window 50 with no visuals. The batch p95 and p99 at windows 50 and 100 are both the maximum of five frames.
 - This constant-Jacobian chain with a shared alignment and selected output does not exercise nonlinear relinearization, arbitrary graph topology, or full estimate publication. Zero allocation calls describe the observed intervals of this workload.
 
 ## Nonlinear relinearization: Full, Threshold, and Budgeted
