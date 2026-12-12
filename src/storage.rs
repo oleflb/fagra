@@ -437,6 +437,36 @@ pub struct BatchPool<B, P> {
     locations: DensePool<FactorLocation>,
 }
 
+#[derive(Default)]
+pub(crate) struct KeyedBatchScratch {
+    positions: Vec<(u32, u32)>,
+    swaps: Vec<(usize, usize)>,
+}
+
+struct PackedBatch<'a, B, P> {
+    batch: &'a mut Batch<B, P>,
+    swaps: &'a mut Vec<(usize, usize)>,
+}
+
+impl<B, P> Drop for PackedBatch<'_, B, P> {
+    fn drop(&mut self) {
+        for &(a, b) in self.swaps.iter().rev() {
+            self.batch.values.swap(a, b);
+            self.batch.keys.swap(a, b);
+        }
+    }
+}
+
+impl<B, P> PackedBatch<'_, B, P> {
+    fn pack(&mut self, index: usize, target: usize) {
+        if index != target {
+            self.swaps.push((index, target));
+            self.batch.values.swap(index, target);
+            self.batch.keys.swap(index, target);
+        }
+    }
+}
+
 impl<B, P> Default for BatchPool<B, P> {
     fn default() -> Self {
         Self {
@@ -455,21 +485,9 @@ impl<B, P> BatchPool<B, P> {
         swaps: &mut Vec<(usize, usize)>,
         mut evaluate: impl FnMut(&B, FactorSelection<'_, P>) -> Result<(), E>,
     ) -> Result<(), E> {
-        struct Packed<'a, B, P> {
-            batch: &'a mut Batch<B, P>,
-            swaps: &'a mut Vec<(usize, usize)>,
-        }
-        impl<B, P> Drop for Packed<'_, B, P> {
-            fn drop(&mut self) {
-                for &(a, b) in self.swaps.iter().rev() {
-                    self.batch.values.swap(a, b);
-                    self.batch.keys.swap(a, b);
-                }
-            }
-        }
         for batch in &mut self.batches.values {
             swaps.clear();
-            let packed = Packed { batch, swaps };
+            let mut packed = PackedBatch { batch, swaps };
             let mut count = 0;
             for index in 0..packed.batch.keys.len() {
                 let id = FactorId(RawKey {
@@ -477,11 +495,7 @@ impl<B, P> BatchPool<B, P> {
                     local: packed.batch.keys[index],
                 });
                 if selected.contains(&id) {
-                    if index != count {
-                        packed.swaps.push((index, count));
-                        packed.batch.values.swap(index, count);
-                        packed.batch.keys.swap(index, count);
-                    }
+                    packed.pack(index, count);
                     count += 1;
                 }
             }
@@ -495,6 +509,48 @@ impl<B, P> BatchPool<B, P> {
                     ),
                 )?;
             }
+        }
+        Ok(())
+    }
+
+    /// Gather touched payloads through the directory; skip keys belonging to other families.
+    /// Reject stale local keys, collapse duplicates and visit batches in slot order.
+    pub(crate) fn with_selected_keys<E: From<KeyError>>(
+        &mut self,
+        ids: &[FactorId],
+        scratch: &mut KeyedBatchScratch,
+        mut evaluate: impl FnMut(&B, FactorSelection<'_, P>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        scratch.positions.clear();
+        let pool = self.locations.id;
+        for &id in ids.iter().filter(|id| id.0.pool == pool) {
+            let location = self.locations.get(id.0)?;
+            scratch
+                .positions
+                .push((location.batch_slot, location.dense_index));
+        }
+        scratch.positions.sort_unstable();
+        scratch.positions.dedup();
+        for group in scratch.positions.chunk_by(|left, right| left.0 == right.0) {
+            let batch = self.batches.at_slot_mut(group[0].0);
+            scratch.swaps.clear();
+            let mut packed = PackedBatch {
+                batch,
+                swaps: &mut scratch.swaps,
+            };
+            // Increasing sources stay ahead of the packed prefix, so no later source moves.
+            for (target, &(_, index)) in group.iter().enumerate() {
+                packed.pack(index as usize, target);
+            }
+            let count = group.len();
+            evaluate(
+                &packed.batch.model,
+                FactorSelection::contiguous(
+                    pool,
+                    &packed.batch.keys[..count],
+                    &packed.batch.values[..count],
+                ),
+            )?;
         }
         Ok(())
     }
@@ -647,4 +703,27 @@ pub(crate) fn checked_cost<R: Real>(result: Result<R, EvaluationError>) -> Resul
         return Err(EvaluationError::InvalidEvaluation.into());
     }
     Ok(cost)
+}
+
+#[cfg(test)]
+#[test]
+fn keyed_selection_packs_in_dense_order_and_restores_on_error() -> Result<(), KeyError> {
+    let mut pool = BatchPool::default();
+    let batch = pool.insert_batch(());
+    pool.insert_into(batch, 10)?;
+    let second = pool.insert_into(batch, 20)?;
+    pool.insert_into(batch, 30)?;
+    let last = pool.insert_into(batch, 40)?;
+    let mut scratch = KeyedBatchScratch::default();
+    let ids = [last.factor_id(), second.factor_id()];
+    let result = pool.with_selected_keys(&ids, &mut scratch, |_, mut selected| {
+        assert_eq!(selected.as_slice(), [20, 40]);
+        assert_eq!(selected.next(), Some((second.factor_id(), &20)));
+        assert_eq!(selected.next(), Some((last.factor_id(), &40)));
+        Err(KeyError::Unknown)
+    });
+    assert!(matches!(result, Err(KeyError::Unknown)));
+    assert_eq!(pool.iter().next().unwrap().2.as_slice(), [10, 20, 30, 40]);
+    assert_eq!(*pool.get(last)?.1, 40);
+    Ok(())
 }
