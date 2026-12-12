@@ -343,7 +343,7 @@ impl<R: Real> Priors<R> {
         self.visit_selected_linearized(states, None, visit)
     }
 
-    fn visit_selected_linearized<S: StateSchema<Scalar = R>>(
+    pub(crate) fn visit_selected_linearized<S: StateSchema<Scalar = R>>(
         &mut self,
         states: &mut S,
         selected: Option<&HashSet<FactorId>>,
