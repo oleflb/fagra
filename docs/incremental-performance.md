@@ -42,6 +42,18 @@
 | 100 | 16 | 122.722 / 138.802 / 149.341 / 341.003 | 11.442 / 12.654 / 22.783 / 24.677 | 34.775 / 38.803 / 48.581 / 84.219 | 170.882 / 189.848 / 201.740 / 426.093 |
 | 100 | 32 | 197.212 / 218.953 / 243.620 / 592.768 | 11.802 / 12.904 / 21.631 / 31.248 | 58.119 / 67.848 / 79.179 / 265.621 | 269.899 / 296.439 / 426.664 / 661.758 |
 
+**Four visuals: selected total latency (µs/frame).** Each `#` is approximately 5 µs.
+
+```text
+Window   Median                           p95
+     2   ##############          68.900   ##############          71.806
+     5   ##########              49.404   ###########             53.340
+    10   ##########              49.724   ##########              52.009
+    20   ##########              49.764   ##########              52.399
+    50   #################       85.522   #####################  103.255
+   100   #####################  104.127   ####################### 117.001
+```
+
 ## Batch latency
 
 Four visuals. Each cell is **median / p95 / p99 / max** in µs. The six runs took 11.10 s combined wall time.
@@ -65,6 +77,18 @@ Per-frame maxima were identical across windows for the counters below. The four 
 | 4 | 5 | 10 | 3 | 18 | 33 | 2 |
 | 16 | 17 | 34 | 3 | 18 | 33 | 2 |
 | 32 | 33 | 66 | 3 | 18 | 33 | 2 |
+
+**Four visuals: selected update work (maximum counts per frame).** Each `#` is one item.
+
+```text
+Window   Factors linearized   Nodes rebuilt   Blocks solved
+     2   #####                ###             ##
+     5   #####                ###             ##
+    10   #####                ###             ##
+    20   #####                ###             ##
+    50   #####                ###             ##
+   100   #####                ###             ##
+```
 
 Every measured interval had zero full rebuilds, zero blocks relinearized, and zero prior blocks backsolved. The maximum previous-model blocks left unchecked by thresholding at windows 2/5/10/20/50/100 was 1/4/9/19/49/99 for every visual count. These counters cover the update; they do not count covariance or retirement work. Batch did not emit work counters.
 
