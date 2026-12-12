@@ -622,6 +622,15 @@ fn accumulate_anchor<R: Real, T: Variable<Scalar = R>>(
         if chart.iter().any(|v| !v.is_finite()) {
             return Err(EvaluationError::InvalidEvaluation.into());
         }
+        let width = T::Dim::DIM;
+        if (0..width).all(|col| {
+            (0..width).all(|row| chart[(row, col)] == if row == col { R::one() } else { R::zero() })
+        }) {
+            jacobian
+                .subcols_mut(start, width)
+                .copy_from(a.subcols(start, width));
+            return Ok(());
+        }
         for col in 0..T::Dim::DIM {
             for row in 0..a.nrows() {
                 let mut value = R::zero();
