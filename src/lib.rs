@@ -74,6 +74,11 @@
 #[cfg(test)]
 extern crate self as fagra;
 
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../examples/slam/geometry.rs"]
+mod geometry;
+
 mod checkpoint;
 mod covariance;
 mod dense;

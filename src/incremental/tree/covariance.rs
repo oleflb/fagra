@@ -216,18 +216,12 @@ impl<R: Real> CovarianceWorkspace<R> {
 }
 
 #[cfg(test)]
-#[allow(dead_code)]
-#[path = "../../../examples/slam/geometry.rs"]
-mod geometry;
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        FactorId, Variable, incremental::linearization::GaussianFactor, optimization::Block,
-        variable::test_support::Vector,
+        FactorId, Variable, geometry::Pose, incremental::linearization::GaussianFactor,
+        optimization::Block, variable::test_support::Vector,
     };
-    use geometry::Pose;
 
     crate::states! { States { poses: Pose, scalars: Vector<1>, zero_dof: Vector<0> } }
 

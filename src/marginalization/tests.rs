@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Tangent, storage::PoolAccess, variable::test_support::Vector};
+use crate::{Tangent, geometry::Pose, storage::PoolAccess, variable::test_support::Vector};
 use faer_ext::nalgebra::{DMatrix, DVector};
 
 impl<R: Real> Elimination<R> {
@@ -18,11 +18,6 @@ impl<R: Real> Elimination<R> {
         ))
     }
 }
-
-#[allow(dead_code)]
-#[path = "../../examples/slam/geometry.rs"]
-mod geometry;
-use geometry::Pose;
 
 fn near(actual: f64, expected: f64, tolerance: f64) {
     assert!(
@@ -120,15 +115,6 @@ fn qr_keeps_directions_lost_by_normal_equations() {
 }
 
 crate::states! { PoseStates { poses: Pose } }
-
-impl Clone for Pose {
-    fn clone(&self) -> Self {
-        Self {
-            rotation: self.rotation,
-            translation: self.translation,
-        }
-    }
-}
 
 #[test]
 fn manifold_prior_uses_the_current_chart_derivative() {

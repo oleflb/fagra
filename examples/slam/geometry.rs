@@ -9,7 +9,7 @@ use fagra::{EvaluationError, Jacobian, Tangent, Variable};
 /// Tangents are body-frame `[vx, vy, vz, wx, wy, wz]`.
 /// `log` takes the principal rotation branch, discontinuous at pi; the inverse
 /// right Jacobian is singular at nonzero multiples of 2*pi rotation.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Pose<R: RealField + Copy = f64> {
     pub rotation: UnitQuaternion<R>,
     pub translation: Vector3<R>,

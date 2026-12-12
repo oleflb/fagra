@@ -276,20 +276,14 @@ pub(super) fn publish<'d, S: IncrementalStates>(
 }
 
 #[cfg(test)]
-#[allow(dead_code)]
-#[path = "../../examples/slam/geometry.rs"]
-mod geometry;
-
-#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{StateStore, variable::test_support::Vector};
+    use crate::{StateStore, geometry::Pose, variable::test_support::Vector};
 
     crate::states! { States { scalars: Vector<1>, pairs: Vector<2> } }
 
     #[test]
     fn right_jacobian_preserves_se3_chart_orientation() -> Result<(), SolverError> {
-        use super::geometry::Pose;
         crate::states! { PoseStates { scalars: Vector<1>, poses: Pose } }
 
         let mut states = PoseStates::default();
