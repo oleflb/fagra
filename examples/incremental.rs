@@ -1,11 +1,15 @@
-//! Rolling f64 linear localization with batch Gauss–Newton + DenseQr.
+//! Rolling f64 linear localization with batch DenseQr or selected incremental updates.
 //!
-//! `cargo run --release --example incremental -- [window=10] [visual=4] [steps=100]`
+//! `cargo run --release --example incremental -- [window=10] [visual=4] [steps=100] [batch|selected|selected-alloc]`
 //! Window is the number of states retained after retirement; total includes graph edits.
 //! Three full frames warm up prior creation, absorption and slot reuse before sampling.
 //! Timings are reported in intervals of up to 1024 measured frames.
-//! Covariance timing includes fresh dense relinearization and factorization; a cached
-//! incremental query would reuse its existing factorization.
+//! The batch baseline times a standalone DenseQr solve and a separate fresh covariance
+//! query; selected mode queries the cached incremental factorization.
+//! `selected-alloc` counts current-thread allocation/reallocation calls without timing.
+
+#[path = "incremental/selected.rs"]
+mod selected;
 
 use std::{
     collections::VecDeque,
@@ -165,8 +169,8 @@ fagra::factors! {
               camera: Batch<CameraBatch, Observation> }
 }
 
-struct Workload {
-    graph: TrackedProblem<States, Factors>,
+struct Workload<G = TrackedProblem<States, Factors>> {
+    graph: G,
     alignment: StateKey<Alignment>,
     camera: BatchKey<CameraBatch>,
     navigation: VecDeque<StateKey<Navigation>>,
@@ -192,18 +196,15 @@ impl Workload {
     }
 
     fn append(&mut self, frame: usize, visual: usize) -> Result<StateKey<Navigation>, SolverError> {
-        let velocity = SVector::<f64, 15>::from_fn(|row, _| (row + 1) as f64 * 0.02);
-        let nominal = velocity * frame as f64;
         let previous = self.navigation.back().copied();
-        let state = self.graph.add(Euclidean(nominal));
+        let (initial, measurement, positions) = frame_input(frame, visual, previous.is_none());
+        let state = self.graph.add(initial);
         self.graph.add_factor(Difference {
             current: state,
             previous,
-            measurement: previous.map_or(nominal, |_| velocity) + noise(frame, 0),
+            measurement,
         })?;
-        let aligned = nominal.fixed_rows::<3>(0) + Vector3::new(0.3, -0.2, 0.1);
-        for index in 1..=visual {
-            let position = aligned + noise::<3>(frame, index);
+        for position in positions {
             self.graph
                 .add_factor_to(self.camera, Observation { state, position })?;
         }
@@ -221,6 +222,24 @@ impl Workload {
         self.navigation.pop_front();
         Ok(())
     }
+}
+
+fn frame_input(
+    frame: usize,
+    visual: usize,
+    first: bool,
+) -> (
+    Navigation,
+    Tangent<Navigation>,
+    impl Iterator<Item = Vector3<f64>>,
+) {
+    let velocity = SVector::<f64, 15>::from_fn(|row, _| (row + 1) as f64 * 0.02);
+    let nominal = velocity * frame as f64;
+    let motion = if first { nominal } else { velocity };
+    let measurement = motion + noise(frame, 0);
+    let aligned = nominal.fixed_rows::<3>(0) + Vector3::new(0.3, -0.2, 0.1);
+    let positions = (1..=visual).map(move |index| aligned + noise::<3>(frame, index));
+    (Euclidean(nominal), measurement, positions)
 }
 
 fn noise<const N: usize>(frame: usize, sample: usize) -> SVector<f64, N> {
@@ -265,6 +284,15 @@ fn report_interval(samples: &mut [[Duration; 4]], last_step: usize) {
     }
 }
 
+fn check_variance(frame: usize, variance: f64) {
+    // Axis 3 has unit prior variance and adds one per odometry link.
+    let expected = frame as f64 + 1.0;
+    assert!(
+        (variance - expected).abs() <= 1e-8 * expected,
+        "frame {frame}: covariance[3,3] = {variance}, expected {expected}"
+    );
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args().skip(1);
     let mut limits = [10_usize, 4, 100];
@@ -272,11 +300,21 @@ fn main() -> Result<(), Box<dyn Error>> {
         *limit = arg.parse()?;
     }
     let [window, visual, steps] = limits;
+    let mode = args.next();
     if args.next().is_some() || window == 0 || steps == 0 {
-        return Err("usage: incremental [window>0] [visual>=0] [steps>0]".into());
+        return Err(
+            "usage: incremental [window>0] [visual>=0] [steps>0] [batch|selected|selected-alloc]"
+                .into(),
+        );
     }
     let first = window.checked_add(WARMUP_FRAMES).ok_or("too many frames")?;
     let end = first.checked_add(steps).ok_or("too many frames")?;
+    match mode.as_deref().unwrap_or("batch") {
+        "batch" => {}
+        "selected" => return selected::run(window, visual, first, end, false),
+        "selected-alloc" => return selected::run(window, visual, first, end, true),
+        _ => return Err("mode must be batch, selected or selected-alloc".into()),
+    }
     self_check(visual.min(4))?;
     let mut workload = Workload::new()?;
     let mut solver = GaussNewton::new(DenseQr::default());
@@ -285,13 +323,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         workload.append(frame, visual)?;
     }
     let mut samples = Vec::with_capacity(steps.min(SAMPLE_INTERVAL));
-    println!("DenseQr f64: window={window} visual={visual} steps={steps} (self-check passed)");
+    println!(
+        "Batch f64 (standalone DenseQr solve + fresh covariance): window={window} visual={visual} steps={steps}"
+    );
     println!("first_step,last_step,phase,median_us,p95_us,p99_us,max_us");
     for frame in window..end {
         let start = Instant::now();
         let current = workload.append(frame, visual)?;
         let update = Instant::now();
         solver.solve_batch(&mut workload.graph, &options)?;
+        black_box(workload.graph.get(current)?);
+        black_box(workload.graph.get(workload.alignment)?);
         let covariance = Instant::now();
         let variance = black_box(workload.covariance(current)?.matrix()[(3, 3)]);
         let retire = Instant::now();
@@ -305,12 +347,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         samples.push([update, covariance, finish - retire, finish - start]);
         let step = frame - first + 1;
         if samples.len() == SAMPLE_INTERVAL || step == steps {
-            // Axis 3 has unit prior variance and adds one per odometry link.
-            let expected = frame as f64 + 1.0;
-            assert!(
-                (variance - expected).abs() <= 1e-8 * expected,
-                "frame {frame}: covariance[3,3] = {variance}, expected {expected}"
-            );
+            check_variance(frame, variance);
             report_interval(&mut samples, step);
             samples.clear();
         }

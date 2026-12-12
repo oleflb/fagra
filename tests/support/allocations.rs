@@ -36,7 +36,7 @@ unsafe impl GlobalAlloc for Counter {
 #[global_allocator]
 static ALLOCATOR: Counter = Counter;
 
-pub(super) fn measured<T>(f: impl FnOnce() -> T) -> (T, usize, u128) {
+pub(super) fn counted<T>(f: impl FnOnce() -> T) -> (T, usize) {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -48,10 +48,17 @@ pub(super) fn measured<T>(f: impl FnOnce() -> T) -> (T, usize, u128) {
         count.set(Some(0));
     });
     let reset = Reset;
-    let start = Instant::now();
     let result = f();
-    let elapsed = start.elapsed().as_nanos();
     let allocations = COUNT.with(|count| count.get().unwrap());
     drop(reset);
+    (result, allocations)
+}
+
+pub(super) fn measured<T>(f: impl FnOnce() -> T) -> (T, usize, u128) {
+    let ((result, elapsed), allocations) = counted(|| {
+        let start = Instant::now();
+        let result = f();
+        (result, start.elapsed().as_nanos())
+    });
     (result, allocations, elapsed)
 }
