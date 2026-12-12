@@ -25,11 +25,11 @@ use crate::{
 pub(super) struct Cache<R> {
     pub(super) index: GraphIndex,
     pub(super) rows: HashMap<FactorId, GaussianFactor<R>>,
-    /// All live blocks, ordered by group (default 0) and then by insertion sequence.
+    /// Dense live keys, sorted by group and insertion sequence on rebuild.
     pub(super) blocks: Vec<BlockId>,
     pub(super) prior_ids: HashSet<FactorId>,
-    scratch: GaussianScratch<R>,
-    spare_rows: Vec<GaussianFactor<R>>,
+    pub(super) scratch: GaussianScratch<R>,
+    pub(super) spare_rows: Vec<GaussianFactor<R>>,
 }
 
 impl<R> Default for Cache<R> {
@@ -69,6 +69,9 @@ impl<R: Real> Cache<R> {
         })?;
         self.blocks
             .sort_by_cached_key(|&id| self.index.block(id).expect("registered block").order);
+        for (position, &id) in self.blocks.iter().enumerate() {
+            self.index.set_block_position(id, position);
+        }
 
         factors.visit(&mut RebuildFactors {
             states,
@@ -117,7 +120,7 @@ impl<R: Real> Cache<R> {
         self.register(id, rows)
     }
 
-    fn register(
+    pub(super) fn register(
         &mut self,
         id: FactorId,
         rows: GaussianFactor<R>,
@@ -126,6 +129,19 @@ impl<R: Real> Cache<R> {
         let owner = self.index.register_factor(id, dependencies)?;
         self.rows.insert(id, rows);
         Ok(owner)
+    }
+
+    pub(super) fn remove_block(&mut self, id: BlockId) {
+        let position = self.index.block(id).expect("prevalidated block").position;
+        assert_eq!(self.blocks[position], id);
+        self.blocks.swap_remove(position);
+        if let Some(&moved) = self.blocks.get(position) {
+            self.index.set_block_position(moved, position);
+        }
+        assert!(
+            self.index.remove_block(id),
+            "prevalidated unreferenced block"
+        );
     }
 }
 
@@ -270,6 +286,11 @@ mod tests {
         };
         rebuild(&mut graph, &mut cache)?;
         assert_eq!(cache.rows[&removed].rows, [1.0, -2.0]);
+        cache.remove_block(other.block_id());
+        assert_eq!(cache.blocks, [retired.block_id(), separator.block_id()]);
+        assert!(cache.index.block(other.block_id()).is_none());
+        assert_eq!(cache.index.block(separator.block_id()).unwrap().position, 1);
+
         graph.marginalize(&[retired.block_id()])?;
         let (stamp, ()) = rebuild(&mut graph, &mut cache)?;
         assert_eq!(cache.blocks, [other.block_id(), separator.block_id()]);

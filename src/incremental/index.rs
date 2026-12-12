@@ -20,6 +20,7 @@ pub(super) struct GraphIndex {
 pub(super) struct IndexedBlock {
     pub(super) order: (usize, u64),
     pub(super) width: usize,
+    pub(super) position: usize,
     pub(super) owned: Vec<FactorId>,
     incident: Vec<Incident>,
 }
@@ -61,6 +62,10 @@ impl GraphIndex {
         self.blocks.get(&id)
     }
 
+    pub(super) fn set_block_position(&mut self, id: BlockId, position: usize) {
+        self.blocks.get_mut(&id).expect("registered block").position = position;
+    }
+
     pub(super) fn factor(&self, id: FactorId) -> Option<&IndexedFactor> {
         self.factors.get(&id)
     }
@@ -76,12 +81,14 @@ impl GraphIndex {
         width: usize,
         order: (usize, u64),
     ) -> bool {
+        let position = self.blocks.len();
         let Entry::Vacant(entry) = self.blocks.entry(id) else {
             return false;
         };
         let mut block = self.spare_blocks.pop().unwrap_or_default();
         block.order = order;
         block.width = width;
+        block.position = position;
         entry.insert(block);
         true
     }
