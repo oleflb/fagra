@@ -1,5 +1,3 @@
-#![cfg_attr(not(test), expect(dead_code, reason = "Solver policy"))]
-
 use std::collections::HashMap;
 
 use faer::traits::math_utils::{infinity, max};

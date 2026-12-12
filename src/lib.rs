@@ -11,7 +11,7 @@
 //! Checked [`replacement`](Problem::set), selected [`joint covariance`](Problem::joint_covariance),
 //! and user-defined robust local models are supported. Covariance can reuse the
 //! final optimizer model through [`GaussNewton::solve_batch_with_covariance`].
-//! [`TrackedProblem`] provides opt-in mutation tracking; no incremental solver is implemented yet.
+//! [`IncrementalGaussNewton`] reuses a square-root factorization across edits to a [`TrackedProblem`].
 //!
 //! # Quick start: one scalar and one prior
 //! [`Variable`] defines how a state changes. [`Factor`] declares its dependencies,
@@ -105,6 +105,9 @@ pub use covariance::{Covariance, CovarianceBlock, CovarianceOptions};
 pub use dense_schur::DenseSchur;
 pub use error::{EvaluationError, KeyError, SolverError};
 pub use factors::{Factor, FactorBatch, FactorSelection};
+pub use incremental::{
+    IncrementalGaussNewton, IncrementalOptions, Relinearization, UpdateStatistics,
+};
 pub use key::{BatchKey, BlockId, FactorId, FactorKey, StateKey};
 pub use linearization::{JacobianBlock, LinearizationSink};
 pub use lsmr::{Lsmr, LsmrDiagnostics, LsmrStatistics, LsmrTermination, LsmrTimings};

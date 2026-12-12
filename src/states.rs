@@ -222,7 +222,6 @@ impl<R: Real, T: Variable<Scalar = R> + Clone, Tail: PointPools<R>> PointPools<R
 /// Evaluate against points with the original schema and key directories. The
 /// caller maintains dense alignment and must leave values and membership alone
 /// inside the callback. Its mutable schema borrow is for prior evaluation.
-#[allow(dead_code, reason = "The incremental solver will consume this API")]
 pub(crate) fn with_points<S: IncrementalStates, T>(
     states: &mut S,
     points: &mut S::Points,

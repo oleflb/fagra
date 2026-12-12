@@ -4,7 +4,10 @@ mod index;
 mod linearization;
 mod points;
 mod policy;
-#[allow(dead_code, reason = "The incremental driver will replay edits")]
 mod replay;
 mod retirement;
+mod solver;
 mod tree;
+
+pub use policy::{IncrementalOptions, Relinearization};
+pub use solver::{IncrementalGaussNewton, UpdateStatistics};

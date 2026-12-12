@@ -35,7 +35,7 @@ pub enum ProblemChange {
 /// Mutations go through this wrapper; there is deliberately no mutable dereference.
 /// Report changes to externally shared evaluator data with [`Self::invalidate_factor`]
 /// or [`Self::invalidate_all`].
-/// No incremental numerical solver is implemented yet.
+/// Use [`crate::IncrementalGaussNewton`] to consume pending edits.
 ///
 /// Mutable access cannot bypass the journal:
 /// ```compile_fail
@@ -61,7 +61,6 @@ pub(crate) struct InsertionOrder {
 impl InsertionOrder {
     /// Return the relative sequence of a live block, or `None` for a nonmember.
     /// Full graph restore can reassign sequences.
-    #[allow(dead_code, reason = "The incremental solver will consume this API")]
     pub(crate) fn sequence(&self, block: BlockId) -> Option<u64> {
         self.sequences.get(&block).copied()
     }
@@ -152,7 +151,6 @@ impl<S: StateSchema, F: FactorSchema<S, Scalar = S::Scalar>> TrackedProblem<S, F
     /// The solver must finish fallible work before publishing graph changes and
     /// invalidate any partial numerical cache on error. Keep the returned stamp
     /// with the accepted model, even when the step had no external edits.
-    #[allow(dead_code, reason = "The incremental solver will consume this API")]
     pub(crate) fn update_incremental<T>(
         &mut self,
         last_stamp: Option<PoolId>,
@@ -178,7 +176,6 @@ impl<S: StateSchema, F: FactorSchema<S, Scalar = S::Scalar>> TrackedProblem<S, F
     }
 
     /// Check the model stamp before serving an incremental query.
-    #[allow(dead_code, reason = "The incremental solver will consume this API")]
     pub(crate) fn is_current(&self, stamp: PoolId) -> bool {
         self.acknowledged == Some(stamp) && self.changes.is_empty()
     }
@@ -193,7 +190,6 @@ impl<S: StateSchema, F: FactorSchema<S, Scalar = S::Scalar>> TrackedProblem<S, F
     /// A stage error must leave the graph and current model intact; the old
     /// stamp is restored. A panic in either phase leaves the stamp invalidated.
     /// Graph changes are not rolled back on panic, including panicking user destructors.
-    #[allow(dead_code, reason = "The incremental solver will consume this API")]
     pub(crate) fn retire_incremental<T, Commit>(
         &mut self,
         stamp: PoolId,
