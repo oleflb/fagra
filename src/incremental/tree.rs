@@ -1,5 +1,6 @@
 #![allow(dead_code, reason = "The incremental solver will consume the forest")]
 
+pub(super) mod covariance;
 pub(super) mod solve;
 
 use std::{
