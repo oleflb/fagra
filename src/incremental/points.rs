@@ -102,6 +102,16 @@ pub(super) fn sync<S: IncrementalStates>(
     }
 }
 
+/// Move the linearization point in its own chart without publishing an estimate.
+pub(super) fn recenter<S: IncrementalStates>(
+    states: &mut S,
+    points: &mut S::Points,
+    key: BlockId,
+    delta: &[S::Scalar],
+) -> Result<(), SolverError> {
+    apply_edit(states, points, key, Edit::Recenter(delta))
+}
+
 /// Remove a live state and its point together. The retirement caller handles factors and priors.
 pub(super) fn swap_remove<S: IncrementalStates>(
     states: &mut S,
@@ -111,9 +121,10 @@ pub(super) fn swap_remove<S: IncrementalStates>(
     apply_edit(states, points, key, Edit::Remove)
 }
 
-enum Edit {
+enum Edit<'a, R> {
     Add,
     Reset,
+    Recenter(&'a [R]),
     Remove,
 }
 
@@ -121,14 +132,14 @@ fn apply_edit<S: IncrementalStates>(
     states: &mut S,
     points: &mut S::Points,
     key: BlockId,
-    edit: Edit,
+    edit: Edit<'_, S::Scalar>,
 ) -> Result<(), SolverError> {
-    struct Apply {
+    struct Apply<'a, R> {
         key: BlockId,
-        edit: Edit,
+        edit: Edit<'a, R>,
         found: bool,
     }
-    impl<R: Real> PointVisitor<R> for Apply {
+    impl<R: Real> PointVisitor<R> for Apply<'_, R> {
         type Error = SolverError;
 
         fn pool<T: Variable<Scalar = R> + Clone>(
@@ -151,6 +162,13 @@ fn apply_edit<S: IncrementalStates>(
                     .get_mut(index)
                     .ok_or(EvaluationError::DimensionMismatch)?
                     .clone_from(&pool.published_values_mut()[index]),
+                Edit::Recenter(delta) => {
+                    let theta = points
+                        .theta
+                        .get_mut(index)
+                        .ok_or(EvaluationError::DimensionMismatch)?;
+                    *theta = checked_retract(theta, delta)?;
+                }
                 Edit::Remove => {
                     pool.validate_point_swap(points.theta.len())?;
                     let published = pool.remove(StateKey::from_raw(self.key.0))?;
@@ -173,6 +191,23 @@ fn apply_edit<S: IncrementalStates>(
         return Err(KeyError::ForeignSolver.into());
     }
     Ok(())
+}
+
+fn checked_retract<R: Real, T: Variable<Scalar = R>>(
+    theta: &T,
+    delta: &[R],
+) -> Result<T, EvaluationError> {
+    if delta.len() != T::Dim::DIM {
+        return Err(EvaluationError::DimensionMismatch);
+    }
+    if delta.iter().any(|value| !value.is_finite()) {
+        return Err(EvaluationError::InvalidEvaluation);
+    }
+    let value = theta.retract(&T::tangent_from_slice(delta));
+    if theta.local(&value).iter().any(|value| !value.is_finite()) {
+        return Err(EvaluationError::InvalidEvaluation);
+    }
+    Ok(value)
 }
 
 /// Publish selected estimates only after every requested retraction has been checked.
@@ -203,18 +238,7 @@ pub(super) fn publish<'d, S: IncrementalStates>(
                     continue;
                 };
                 let index = index?;
-                let delta = (self.delta)(key);
-                if delta.len() != T::Dim::DIM {
-                    return Err(EvaluationError::DimensionMismatch.into());
-                }
-                if delta.iter().any(|value| !value.is_finite()) {
-                    return Err(EvaluationError::InvalidEvaluation.into());
-                }
-                let theta = &points.theta[index];
-                let value = theta.retract(&T::tangent_from_slice(delta));
-                if theta.local(&value).iter().any(|value| !value.is_finite()) {
-                    return Err(EvaluationError::InvalidEvaluation.into());
-                }
+                let value = checked_retract(&points.theta[index], (self.delta)(key))?;
                 points.staged.push((index, value));
                 self.count += 1;
             }
@@ -328,6 +352,21 @@ mod tests {
         assert_eq!(states.get(first)?.log()[0], 7.0);
         assert_eq!(states.get(second)?.log()[0], 5.0);
         let Ok(()) = states.visit_points(&mut points, &mut CheckRetained(first.block_id()));
+
+        let key = first.block_id();
+        recenter(&mut states, &mut points, key, &[2.0])?;
+        assert_eq!(states.get(first)?.log()[0], 7.0);
+        assert!(matches!(
+            recenter(&mut states, &mut points, key, &[]),
+            Err(SolverError::Evaluation(EvaluationError::DimensionMismatch))
+        ));
+        assert!(matches!(
+            recenter(&mut states, &mut points, key, &[f64::INFINITY]),
+            Err(SolverError::Evaluation(EvaluationError::InvalidEvaluation))
+        ));
+        publish(&mut states, &mut points, &[key], |_| &[0.0])?;
+        assert_eq!(states.get(first)?.log()[0], 6.0);
+
         swap_remove(&mut states, &mut points, first.block_id())?;
         publish(&mut states, &mut points, &[second.block_id()], |_| &[4.0])?;
         assert_eq!(states.get(second)?.log()[0], 9.0);
