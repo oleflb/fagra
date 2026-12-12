@@ -3,13 +3,15 @@
     expect(dead_code, reason = "The incremental cache will collect these rows")
 )]
 
+mod batch;
+
 use crate::{
     BlockId, EvaluationError, Factor, FactorBatch, FactorId, FactorKey, KeyError,
     LinearizationSink, Real, SolverError,
     covariance::block_width,
     factors::{FactorSchema, FactorVisitor},
     marginalization::Rows,
-    optimization::{Block, CheckedSink, FactorPlan, Layout, LeastSquaresBackend},
+    optimization::{Block, CheckedSink, FactorPlan, Layout},
     states::StateSchema,
     storage::{BatchPool, FactorPool},
 };
@@ -71,12 +73,7 @@ impl<R: Real> GaussianFactor<R> {
         if !collect.found {
             return Err(KeyError::ForeignSolver.into());
         }
-        let dimension = scratch.layout.dimension;
-        self.stride = dimension
-            .checked_add(1)
-            .ok_or(EvaluationError::DimensionMismatch)?;
-        std::mem::swap(&mut self.columns, &mut scratch.layout.blocks);
-        std::mem::swap(&mut self.rows, &mut scratch.rows.values);
+        scratch.take_rows(self)?;
         Ok(())
     }
 }
@@ -88,14 +85,24 @@ struct Collect<'a, S, R> {
     found: bool,
 }
 
-impl<R: Real, S: StateSchema<Scalar = R>> Collect<'_, S, R> {
-    fn evaluate(
+impl<R: Real> GaussianScratch<R> {
+    pub(super) fn take_rows(&mut self, out: &mut GaussianFactor<R>) -> Result<(), EvaluationError> {
+        let dimension = self.layout.dimension;
+        out.stride = dimension
+            .checked_add(1)
+            .ok_or(EvaluationError::DimensionMismatch)?;
+        std::mem::swap(&mut out.columns, &mut self.layout.blocks);
+        std::mem::swap(&mut out.rows, &mut self.rows.values);
+        Ok(())
+    }
+
+    fn prepare<E: From<EvaluationError>>(
         &mut self,
+        id: FactorId,
         visit: impl FnOnce(&mut Vec<BlockId>),
-        emit: impl FnOnce(&S, &mut CheckedSink<'_, Rows<R>>) -> Result<(), EvaluationError>,
-    ) -> Result<(), SolverError> {
-        let scratch = &mut *self.scratch;
-        let (layout, dependencies) = (&mut scratch.layout, &mut scratch.dependencies);
+        mut width: impl FnMut(BlockId) -> Result<usize, E>,
+    ) -> Result<(), E> {
+        let (layout, dependencies) = (&mut self.layout, &mut self.dependencies);
         dependencies.clear();
         visit(dependencies);
         layout.clear();
@@ -103,7 +110,7 @@ impl<R: Real, S: StateSchema<Scalar = R>> Collect<'_, S, R> {
             if layout.block_index.contains_key(&id) {
                 continue;
             }
-            let width = block_width(self.states, id)?;
+            let width = width(id)?;
             layout.block_index.insert(id, layout.blocks.len());
             layout.blocks.push(Block {
                 id,
@@ -117,30 +124,60 @@ impl<R: Real, S: StateSchema<Scalar = R>> Collect<'_, S, R> {
         }
         // Every block of this local layout belongs to its only factor.
         layout.dependencies.extend(0..layout.blocks.len());
-        layout.factor_index.insert(self.id, 0);
+        layout.factor_index.insert(id, 0);
         layout.factors.push(FactorPlan {
-            id: self.id,
+            id,
             dependencies: 0..layout.blocks.len(),
         });
-        scratch.rows.prepare(layout.dimension)?;
-        scratch.marks.resize(layout.blocks.len(), 0);
-        scratch.marks.fill(0);
-        let mut sink = CheckedSink {
-            backend: &mut scratch.rows,
-            layout,
-            seen: &mut [false],
-            block_marks: &mut scratch.marks,
-            columns: &mut scratch.offsets,
+        self.rows.dimension = layout.dimension;
+        self.rows.values.clear();
+        self.marks.resize(layout.blocks.len(), 0);
+        self.marks.fill(0);
+        Ok(())
+    }
+
+    fn checked<'a>(&'a mut self, seen: &'a mut [bool]) -> CheckedSink<'a, Rows<R>> {
+        CheckedSink {
+            backend: &mut self.rows,
+            layout: &self.layout,
+            seen,
+            block_marks: &mut self.marks,
+            columns: &mut self.offsets,
             emission: 0,
             allowed: 0..1,
             next_expected: 0,
             active: None,
             failed: false,
-        };
-        emit(self.states, &mut sink)?;
+        }
+    }
+
+    pub(super) fn evaluate<S: StateSchema<Scalar = R>>(
+        &mut self,
+        states: &mut S,
+        id: FactorId,
+        visit: impl FnOnce(&mut Vec<BlockId>),
+        emit: impl FnOnce(&S, &mut CheckedSink<'_, Rows<R>>) -> Result<(), EvaluationError>,
+    ) -> Result<(), SolverError> {
+        self.prepare(id, visit, |id| {
+            block_width(states, id).map_err(SolverError::from)
+        })?;
+        let mut seen = [false];
+        let mut sink = self.checked(&mut seen);
+        emit(states, &mut sink)?;
         if sink.failed || !sink.seen[0] {
             return Err(EvaluationError::InvalidEmission.into());
         }
+        Ok(())
+    }
+}
+
+impl<R: Real, S: StateSchema<Scalar = R>> Collect<'_, S, R> {
+    fn evaluate(
+        &mut self,
+        visit: impl FnOnce(&mut Vec<BlockId>),
+        emit: impl FnOnce(&S, &mut CheckedSink<'_, Rows<R>>) -> Result<(), EvaluationError>,
+    ) -> Result<(), SolverError> {
+        self.scratch.evaluate(self.states, self.id, visit, emit)?;
         self.found = true;
         Ok(())
     }
@@ -184,6 +221,7 @@ impl<R: Real, S: StateSchema<Scalar = R>> FactorVisitor<S, R> for Collect<'_, S,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::incremental::index::GraphIndex;
     use crate::{
         EvaluationError::InvalidEmission, FactorSelection, JacobianBlock, SolverError::Evaluation,
         StateKey, Variable, storage::PoolAccess,
@@ -195,12 +233,17 @@ mod tests {
     crate::factors! { Factors { batched: Batch<Model, Observation> } }
 
     struct Observation(StateKey<Value>, f64);
-    struct Model;
+    #[derive(Default)]
+    struct Model(std::cell::RefCell<usize>);
 
     impl FactorBatch<States> for Model {
         type Scalar = f64;
         type Factor = Observation;
         fn visit_variables(&self, factor: &Observation, mut visit: impl FnMut(BlockId)) {
+            assert!(
+                self.0.try_borrow().is_ok(),
+                "reentrant dependency discovery"
+            );
             visit(factor.0.block_id());
         }
         fn cost(
@@ -213,19 +256,22 @@ mod tests {
         fn linearize<L: LinearizationSink<Scalar = f64>>(
             &self,
             _: &States,
-            mut selection: FactorSelection<'_, Self::Factor>,
+            selection: FactorSelection<'_, Self::Factor>,
             sink: &mut L,
         ) -> Result<(), EvaluationError> {
-            assert_eq!(selection.len(), 1);
-            let (id, &Observation(key, value)) = selection.next().unwrap();
-            sink.factor(id, |sink| {
-                let jacobian = SMatrix::<f64, 1, 1>::new(2.);
-                let _ = sink.residual(
-                    &SVector::<f64, 1>::new(value),
-                    &[JacobianBlock::new(key, &jacobian)],
-                );
-                Ok(())
-            })
+            let mut calls = self.0.borrow_mut();
+            *calls += 1;
+            for (id, &Observation(key, value)) in selection {
+                sink.factor(id, |sink| {
+                    let jacobian = SMatrix::<f64, 1, 1>::new(2.);
+                    let _ = sink.residual(
+                        &SVector::<f64, 1>::new(value),
+                        &[JacobianBlock::new(key, &jacobian)],
+                    );
+                    Ok(())
+                })?;
+            }
+            Ok(())
         }
     }
 
@@ -235,7 +281,7 @@ mod tests {
         let state = states.pool_mut().insert(Value::identity());
         let mut factors = Factors::default();
         let batch_pool: &mut BatchPool<Model, Observation> = factors.pool_mut();
-        let batch = batch_pool.insert_batch(Model);
+        let batch = batch_pool.insert_batch(Model::default());
         let stale = batch_pool.insert_into(batch, Observation(state, 1.))?;
         let invalid = batch_pool.insert_into(batch, Observation(state, f64::INFINITY))?;
         let selected = batch_pool.insert_into(batch, Observation(state, 3.))?;
@@ -250,6 +296,37 @@ mod tests {
         assert_eq!(result.columns.len(), 1);
         assert_eq!(result.columns[0].id, state.block_id());
         assert_eq!(result.rows, [2., 3.]);
+        Ok(())
+    }
+
+    #[test]
+    fn full_batch_routes_local_rows() -> Result<(), SolverError> {
+        let mut states = States::default();
+        let pool = states.pool_mut();
+        let first = pool.insert(Value::identity());
+        let second = pool.insert(Value::identity());
+        let mut index = GraphIndex::default();
+        assert!(index.register_block(first.block_id(), 1, (0, 0)));
+        assert!(index.register_block(second.block_id(), 1, (0, 1)));
+        let mut batches = BatchPool::default();
+        let batch = batches.insert_batch(Model::default());
+        let first_id = batches.insert_into(batch, Observation(first, 3.))?;
+        batches.insert_into(batch, Observation(second, 4.))?;
+        let (mut output, mut spare) = (Vec::new(), Vec::new());
+        let (_, model, selection) = batches.iter().next().unwrap();
+        let mut scratch = GaussianScratch::default();
+        scratch.collect_batch(&states, model, selection, &index, &mut output, &mut spare)?;
+        assert_eq!(*model.0.borrow(), 1);
+        assert_eq!(output[0].0, first_id.factor_id());
+        assert_eq!(output[0].1.rows, [2., 3.]);
+        assert_eq!(output[1].1.columns[0].id, second.block_id());
+        assert_eq!(output[1].1.rows, [2., 4.]);
+        batches.insert_into(batch, Observation(first, f64::INFINITY))?;
+        let (_, model, selection) = batches.iter().next().unwrap();
+        let failed =
+            scratch.collect_batch(&states, model, selection, &index, &mut output, &mut spare);
+        assert!(matches!(failed, Err(Evaluation(InvalidEmission))));
+        assert_eq!(output.len(), 2);
         Ok(())
     }
 }
