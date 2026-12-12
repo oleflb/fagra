@@ -10,7 +10,7 @@ use std::{
 };
 
 use faer::{
-    Conj, Mat, Par,
+    Conj, Mat, MatRef, Par,
     dyn_stack::{MemBuffer, MemStack},
     linalg::{householder, qr::col_pivoting::factor},
 };
@@ -246,6 +246,43 @@ impl<R: Real> Priors<R> {
             .fold(R::zero(), |sum, &r| sum + (R::from_f64_impl(0.5) * r) * r)))
     }
 
+    /// Visit every prior linearized at the values currently visible through `states`.
+    /// Block ranges index columns in the borrowed Jacobian.
+    pub(crate) fn visit_linearized<S: StateSchema<Scalar = R>>(
+        &mut self,
+        states: &mut S,
+        visit: impl FnMut(
+            FactorId,
+            &[(BlockId, Range<usize>)],
+            MatRef<'_, R>,
+            &[R],
+        ) -> Result<(), SolverError>,
+    ) -> Result<(), SolverError> {
+        self.visit_selected_linearized(states, None, visit)
+    }
+
+    fn visit_selected_linearized<S: StateSchema<Scalar = R>>(
+        &mut self,
+        states: &mut S,
+        selected: Option<&HashSet<FactorId>>,
+        mut visit: impl FnMut(
+            FactorId,
+            &[(BlockId, Range<usize>)],
+            MatRef<'_, R>,
+            &[R],
+        ) -> Result<(), SolverError>,
+    ) -> Result<(), SolverError> {
+        self.update(states, true, selected)?;
+        for (key, prior) in self.entries.iter() {
+            let id = FactorId(key);
+            if selected.is_some_and(|ids| !ids.contains(&id)) {
+                continue;
+            }
+            visit(id, &prior.blocks, prior.jacobian.as_ref(), &prior.residual)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn linearize<S: StateSchema<Scalar = R>, B: LeastSquaresBackend<Scalar = R>>(
         &mut self,
         states: &mut S,
@@ -253,27 +290,25 @@ impl<R: Real> Priors<R> {
         layout: &Layout,
         selected: Option<&HashSet<FactorId>>,
     ) -> Result<(), SolverError> {
-        self.update(states, true, selected)?;
-        for (key, prior) in self.entries.iter() {
-            if selected.is_some_and(|ids| !ids.contains(&FactorId(key))) {
-                continue;
-            }
-            backend.accumulate(
-                DVectorView::from_slice(prior.residual.as_slice(), prior.residual.len()),
-                prior.blocks.iter().map(|(id, range)| {
-                    let column = layout.blocks[layout.block_index[id]].offset;
-                    (
-                        column,
-                        prior
-                            .jacobian
-                            .as_ref()
-                            .subcols(range.start, range.len())
-                            .into_nalgebra(),
+        let accumulate =
+            |_, blocks: &[(BlockId, Range<usize>)], jacobian: MatRef<'_, R>, residual: &[R]| {
+                backend
+                    .accumulate(
+                        DVectorView::from_slice(residual, residual.len()),
+                        blocks.iter().map(|(id, range)| {
+                            let column = layout.blocks[layout.block_index[id]].offset;
+                            (
+                                column,
+                                jacobian.subcols(range.start, range.len()).into_nalgebra(),
+                            )
+                        }),
                     )
-                }),
-            )?;
+                    .map_err(SolverError::from)
+            };
+        match selected {
+            Some(ids) => self.visit_selected_linearized(states, Some(ids), accumulate),
+            None => self.visit_linearized(states, accumulate),
         }
-        Ok(())
     }
 }
 
