@@ -106,7 +106,7 @@ pub use dense_schur::DenseSchur;
 pub use error::{EvaluationError, KeyError, SolverError};
 pub use factors::{Factor, FactorBatch, FactorSelection};
 pub use incremental::{
-    IncrementalGaussNewton, IncrementalOptions, Relinearization, UpdateStatistics,
+    IncrementalGaussNewton, IncrementalOptions, Relinearization, SelectedSession, UpdateStatistics,
 };
 pub use key::{BatchKey, BlockId, FactorId, FactorKey, StateKey};
 pub use linearization::{JacobianBlock, LinearizationSink};

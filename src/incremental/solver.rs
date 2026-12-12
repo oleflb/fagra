@@ -44,7 +44,7 @@ pub struct UpdateStatistics {
 ///
 /// Changing the rank tolerance or [ordering group](Self::set_ordering_group), or calling
 /// [`TrackedProblem::invalidate_all`], makes the next update rebuild from published estimates.
-/// With selected output, materialize all estimates
+/// With selected output, [materialize all estimates](super::SelectedSession::materialize_all)
 /// before requesting a rebuild to preserve the previous step for unselected states.
 ///
 /// When reusing the model, the default [`Relinearization::Full`] policy backsolves the entire

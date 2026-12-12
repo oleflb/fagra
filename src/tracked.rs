@@ -145,6 +145,13 @@ impl<S: StateSchema, F: FactorSchema<S, Scalar = S::Scalar>> TrackedProblem<S, F
         &self.changes
     }
 
+    pub(crate) fn validate_requested(&mut self, ids: &[BlockId]) -> Result<(), SolverError> {
+        for &id in ids {
+            crate::covariance::block_width(self.problem.incremental_parts().0, id)?;
+        }
+        Ok(())
+    }
+
     /// Run an incremental step with insertion order and replayable edits or a rebuild request.
     ///
     /// State membership must stay unchanged.
