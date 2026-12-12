@@ -80,6 +80,7 @@ mod dense;
 mod dense_schur;
 mod error;
 mod factors;
+mod incremental;
 mod key;
 mod linear_model;
 mod linearization;
