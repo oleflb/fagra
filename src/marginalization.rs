@@ -127,7 +127,6 @@ impl<R: Real> Priors<R> {
     /// `separator_ids` is caller-owned duplicate-check scratch, cleared before use.
     /// On error the old priors, cost and state values remain intact. The caller handles
     /// ordinary factors and state/point membership after success.
-    #[allow(dead_code, reason = "Incremental retirement is internal")]
     pub(crate) fn replace_from_message<S: IncrementalStates<Scalar = R>>(
         &mut self,
         states: &mut S,

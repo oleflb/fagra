@@ -1,8 +1,3 @@
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "The incremental tree will use the index")
-)]
-
 use std::collections::{HashMap, hash_map::Entry};
 
 use crate::{BlockId, EvaluationError, FactorId, KeyError, SolverError};
@@ -68,10 +63,6 @@ impl GraphIndex {
 
     pub(super) fn factor(&self, id: FactorId) -> Option<&IndexedFactor> {
         self.factors.get(&id)
-    }
-
-    pub(super) fn ownerless_factors(&self) -> &[FactorId] {
-        &self.ownerless
     }
 
     /// Store the graph's (group, chronological sequence) for a new key.
@@ -258,9 +249,9 @@ mod tests {
         assert!(matches!(index.remove_factor(first), Err(KeyError::Unknown)));
         assert_eq!(index.remove_factor(reused)?, Some(other));
         assert_eq!(index.register_factor(reused, [])?, None);
-        assert_eq!(index.ownerless_factors(), [reused]);
+        assert_eq!(index.ownerless, [reused]);
         assert_eq!(index.remove_factor(reused)?, None);
-        assert!(index.ownerless_factors().is_empty());
+        assert!(index.ownerless.is_empty());
         Ok(())
     }
 }

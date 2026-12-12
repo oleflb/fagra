@@ -1,5 +1,3 @@
-#![allow(dead_code, reason = "The incremental solver will consume this API")]
-
 use std::convert::Infallible;
 
 use faer_ext::nalgebra::DimName;

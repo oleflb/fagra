@@ -1,8 +1,3 @@
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "The incremental cache will collect these rows")
-)]
-
 mod batch;
 
 use crate::{

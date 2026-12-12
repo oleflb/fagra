@@ -1,8 +1,3 @@
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "The incremental update will own the cache")
-)]
-
 use std::collections::{HashMap, HashSet};
 
 use faer_ext::nalgebra::DimName;

@@ -1,9 +1,6 @@
-#![allow(
-    dead_code,
-    reason = "The incremental solver will consume these helpers"
-)]
-
 use std::collections::HashSet;
+
+pub(super) mod transfer;
 
 use super::index::GraphIndex;
 use crate::{

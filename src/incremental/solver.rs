@@ -61,6 +61,7 @@ pub struct IncrementalGaussNewton<S: IncrementalStates> {
     pub(super) recentered: Vec<BlockId>,
     resets: HashSet<BlockId>,
     pub(super) query: super::query::QueryScratch<S::Scalar>,
+    pub(super) retirement: super::retirement::transfer::RetirementScratch<S::Scalar>,
 }
 
 impl<S: IncrementalStates> Default for IncrementalGaussNewton<S> {
@@ -77,6 +78,7 @@ impl<S: IncrementalStates> Default for IncrementalGaussNewton<S> {
             recentered: Vec::new(),
             resets: HashSet::new(),
             query: Default::default(),
+            retirement: Default::default(),
         }
     }
 }
