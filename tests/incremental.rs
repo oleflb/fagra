@@ -363,3 +363,76 @@ fn rank_error_keeps_estimates_and_edits_for_retry() -> Result<(), SolverError> {
     close(graph.get(x)?.0, 5.);
     Ok(())
 }
+
+#[test]
+fn rejected_retirement_and_selection_keep_the_session_current() -> Result<(), SolverError> {
+    let foreign = graph().add(Scalar(0.)).block_id();
+    let mut session = SelectedSession::new(graph(), IncrementalGaussNewton::new());
+    let leaf = session.add(Scalar(0.));
+    let root = session.add(Scalar(0.));
+    session.add_factor(difference(leaf, root, 2.))?;
+    session.add_factor(prior(root, 3.))?;
+    let options = IncrementalOptions::default();
+    let requested = [root.block_id()];
+    session.update_selected(&options, &requested)?;
+
+    assert!(matches!(
+        session.retire_leaf(root.block_id()),
+        Err(SolverError::Evaluation(
+            EvaluationError::UnsupportedStructure
+        ))
+    ));
+    close(session.estimate(root)?.0, 3.);
+    assert!(matches!(
+        session.update_selected(&options, &[foreign]),
+        Err(SolverError::Key(KeyError::ForeignSolver))
+    ));
+    close(session.estimate(root)?.0, 3.);
+    assert!(!session.update_selected(&options, &requested)?.rebuilt);
+    Ok(())
+}
+
+#[test]
+fn selected_failure_allows_restart_or_escape_with_published_values() -> Result<(), SolverError> {
+    let mut session = SelectedSession::new(graph(), IncrementalGaussNewton::new());
+    let x = session.add(Scalar(0.));
+    let omitted = session.add(Scalar(-5.));
+    let anchor = session.add_factor(prior(x, 2.))?;
+    session.add_factor(prior(omitted, 7.))?;
+    let options = IncrementalOptions::default();
+    let requested = [x.block_id()];
+    session.update_selected(&options, &requested)?;
+
+    session.remove_factor(anchor)?;
+    assert!(matches!(
+        session.update_selected(&options, &requested),
+        Err(SolverError::LinearSolveFailed)
+    ));
+    let mut session = match session.try_into_problem() {
+        Err((session, SolverError::Key(KeyError::Stale))) => session,
+        _ => panic!("a failed session must reject materialization"),
+    };
+    session.add_factor(prior(x, 5.))?;
+    assert!(matches!(
+        session.update_selected(&options, &requested),
+        Err(SolverError::Key(KeyError::Stale))
+    ));
+    session.restart_from_published();
+    assert!(session.update_selected(&options, &requested)?.rebuilt);
+    close(session.estimate(x)?.0, 5.);
+
+    let unanchored = session.add(Scalar(9.));
+    assert!(matches!(
+        session.update_selected(&options, &requested),
+        Err(SolverError::LinearSolveFailed)
+    ));
+    let graph = session.into_published_problem();
+    close(graph.get(x)?.0, 5.);
+    close(graph.get(omitted)?.0, -5.);
+    close(graph.get(unanchored)?.0, 9.);
+    assert_eq!(
+        graph.changes(),
+        &[fagra::ProblemChange::StateAdded(unanchored.block_id())]
+    );
+    Ok(())
+}
