@@ -155,6 +155,54 @@ fn selected_inverse_matches_reference_and_marginalized_history() {
     check::<f32>();
 }
 
+impl Clone for Scalar<f32> {
+    fn clone(&self) -> Self {
+        Self(self.0)
+    }
+}
+
+#[test]
+fn incremental_selected_covariance_and_retirement_in_f32() -> Result<(), SolverError> {
+    use fagra::{IncrementalGaussNewton, Problem, SelectedSession, TrackedProblem};
+
+    let graph = TrackedProblem::new(Problem::<States<f32>, example::Factors<f32>>::new());
+    let mut session = SelectedSession::new(graph, IncrementalGaussNewton::new());
+    let x = session.add(Scalar(0.));
+    let y = session.add(Scalar(0.));
+    for (variable, measurement) in [(x, 1.), (y, 6.)] {
+        session.add_factor(Prior {
+            variable,
+            measurement,
+        })?;
+    }
+    session.add_factor(Difference {
+        x,
+        y,
+        measurement: 2.,
+    })?;
+
+    let near = |actual: f32, expected: f32| {
+        assert!((actual - expected).abs() < 1e-5, "{actual} != {expected}");
+    };
+    let selected = [y.block_id()];
+    session.update_selected(&Default::default(), &selected)?;
+    near(session.estimate(y)?.0, 5.);
+    let covariance = session.joint_covariance_view(&[y.block_id(), x.block_id()])?;
+    near(covariance.block(y, x)?[(0, 0)], 1. / 3.);
+    near(covariance.block(y, y)?[(0, 0)], 2. / 3.);
+    assert!(matches!(session.estimate(x), Err(KeyError::Stale)));
+
+    assert_eq!(session.retire_leaf(x.block_id())?.prior_rows, 1);
+    assert!(matches!(session.estimate(x), Err(KeyError::Stale)));
+    session.set(y, Scalar(-2.))?;
+    let update = session.update_selected(&Default::default(), &selected)?;
+    assert!(!update.rebuilt);
+    near(session.estimate(y)?.0, 5.);
+    let covariance = session.joint_covariance_view(&selected)?;
+    near(covariance.block(y, y)?[(0, 0)], 2. / 3.);
+    Ok(())
+}
+
 #[test]
 fn checked_selection_and_singular_information_do_not_change_estimates() {
     let mut graph = Solver::<States<f64>, Factors<f64>>::new();
