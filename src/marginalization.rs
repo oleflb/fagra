@@ -10,7 +10,7 @@ use std::{
 };
 
 use faer::{
-    Conj, Mat, MatRef, Par,
+    Conj, Mat, MatMut, MatRef, Par,
     dyn_stack::{MemBuffer, MemStack},
     linalg::{householder, qr::col_pivoting::factor},
 };
@@ -21,12 +21,12 @@ use faer_ext::{
 
 use crate::{
     BlockId, EvaluationError, Factor, FactorBatch, FactorId, KeyError, LinearizationSink, Real,
-    SolverError, StateKey, Variable,
+    SolverError, StateKey, Tangent, Variable,
     dense::DensePool,
     factors::{FactorSchema, FactorVisitor},
     key::RawKey,
     optimization::{Block, CheckedSink, Layout, LeastSquaresBackend},
-    states::{StateSchema, StateVisitor},
+    states::{IncrementalStates, PointVisitor, PoolPoints, StateSchema, StateVisitor},
     storage::{BatchPool, FactorPool, StatePool, checked_cost},
 };
 
@@ -120,6 +120,106 @@ impl<R: Real> Default for Priors<R> {
 }
 
 impl<R: Real> Priors<R> {
+    /// Replace live prior IDs with a cached `[J | r]` message. Its right increments must
+    /// use `x = theta.compose(Exp(delta))` at the exact, densely aligned `points` supplied
+    /// here. `blocks` partitions `J` in natural separator order with message-local offsets.
+    /// `constant` is only the new irreducible cost. Zero rows publish no new prior.
+    /// `separator_ids` is caller-owned duplicate-check scratch, cleared before use.
+    /// On error the old priors, cost and state values remain intact. The caller handles
+    /// ordinary factors and state/point membership after success.
+    #[allow(dead_code, reason = "Incremental retirement is internal")]
+    pub(crate) fn replace_from_message<S: IncrementalStates<Scalar = R>>(
+        &mut self,
+        states: &mut S,
+        points: &mut S::Points,
+        leaf_message: (&[Block], MatRef<'_, R>, R),
+        absorbed: &HashSet<FactorId>,
+        separator_ids: &mut HashSet<BlockId>,
+    ) -> Result<Option<FactorId>, SolverError> {
+        let (blocks, message, constant) = leaf_message;
+        let rows = message.nrows();
+        let columns = message
+            .ncols()
+            .checked_sub(1)
+            .filter(|&columns| rows <= columns)
+            .ok_or(EvaluationError::DimensionMismatch)?;
+        if !finite(message) {
+            return Err(EvaluationError::InvalidEvaluation.into());
+        }
+        let increment = checked_cost(Ok(constant))?;
+        let constant = checked_cost(Ok(self.constant + increment))?;
+        for id in absorbed {
+            self.entries.index(id.0)?;
+        }
+
+        let mut end = 0usize;
+        separator_ids.clear();
+        for block in blocks {
+            end = end
+                .checked_add(block.width)
+                .filter(|&next| block.offset == end && next <= columns)
+                .ok_or(EvaluationError::DimensionMismatch)?;
+            if !separator_ids.insert(block.id) {
+                return Err(EvaluationError::InvalidEmission.into());
+            }
+        }
+        if end != columns {
+            return Err(EvaluationError::DimensionMismatch.into());
+        }
+
+        let jacobian = message.subcols(0, columns);
+        let residual = || (0..rows).map(|row| message[(row, columns)]);
+        let mut capture = CaptureMessageAnchors {
+            staged: None,
+            jacobian,
+            blocks,
+            found: 0,
+        };
+        states.visit_points(points, &mut capture)?;
+        if capture.found != blocks.len() {
+            return Err(KeyError::ForeignSolver.into());
+        }
+
+        let mut pending = Pending::begin(states, self, absorbed.len(), rows != 0);
+        if let Some(key) = pending.new {
+            let prior = pending.priors.entries.get_mut(key)?;
+            for buffer in [&mut prior.residual, &mut prior.b] {
+                buffer.clear();
+                buffer.extend(residual());
+            }
+            prior.jacobian.resize(rows, columns);
+            capture.staged = Some((key, prior));
+            pending.states.visit_points(points, &mut capture)?;
+        }
+        if let Some((_, prior)) = capture.staged {
+            for residual in [&prior.residual, &prior.b] {
+                let cost = residual.iter().fold(R::zero(), add_residual_cost);
+                checked_cost(Ok(constant + cost))?;
+            }
+
+            prior.a.resize(rows, columns);
+            prior.a.as_mut().copy_from(jacobian);
+            prior.b.clear();
+            prior.b.extend(residual());
+            prior.blocks.clear();
+            prior
+                .blocks
+                .extend(blocks.iter().map(|b| (b.id, b.offset..b.offset + b.width)));
+        }
+
+        if !absorbed.is_empty() {
+            let Ok(()) = pending.states.visit(&mut DeleteAnchors(absorbed));
+            let entries = &mut pending.priors.entries;
+            for id in absorbed {
+                let prior = entries.remove(id.0).expect("preflighted prior");
+                pending.priors.spare.push(prior);
+            }
+        }
+        pending.priors.constant = constant;
+        pending.published = true;
+        Ok(pending.new.map(FactorId))
+    }
+
     pub(crate) fn checkpoint(&self) -> PriorCheckpoint<R> {
         PriorCheckpoint {
             entries: self.entries.snapshot_with(|prior| Prior {
@@ -187,32 +287,14 @@ impl<R: Real> Priors<R> {
                     {
                         continue;
                     }
-                    let delta = anchor.inverse.compose(pool.get(anchor.state)?).log();
-                    if delta.iter().any(|v| !v.is_finite()) {
-                        return Err(EvaluationError::InvalidEvaluation.into());
-                    }
                     let prior = self.priors.entries.get_mut(anchor.prior)?;
-                    let start = anchor.column;
-                    for row in 0..prior.a.nrows() {
-                        for col in 0..T::Dim::DIM {
-                            prior.residual[row] += prior.a[(row, start + col)] * delta[col];
-                        }
-                    }
-                    if self.derivatives {
-                        let chart = T::right_jacobian_inverse(&delta);
-                        if chart.iter().any(|v| !v.is_finite()) {
-                            return Err(EvaluationError::InvalidEvaluation.into());
-                        }
-                        for col in 0..T::Dim::DIM {
-                            for row in 0..prior.a.nrows() {
-                                let mut value = R::zero();
-                                for k in 0..T::Dim::DIM {
-                                    value += prior.a[(row, start + k)] * chart[(k, col)];
-                                }
-                                prior.jacobian[(row, start + col)] = value;
-                            }
-                        }
-                    }
+                    accumulate_anchor::<R, T>(
+                        prior.a.as_ref(),
+                        &mut prior.residual,
+                        self.derivatives.then(|| prior.jacobian.as_mut()),
+                        anchor.column,
+                        &anchor.inverse.compose(pool.get(anchor.state)?).log(),
+                    )?;
                 }
                 Ok(())
             }
@@ -225,7 +307,7 @@ impl<R: Real> Priors<R> {
         for (key, prior) in self.entries.iter() {
             if selected.is_none_or(|ids| ids.contains(&FactorId(key)))
                 && (prior.residual.iter().any(|v| !v.is_finite())
-                    || (derivatives && !finite(&prior.jacobian)))
+                    || (derivatives && !finite(prior.jacobian.as_ref())))
             {
                 return Err(EvaluationError::InvalidEvaluation.into());
             }
@@ -243,7 +325,7 @@ impl<R: Real> Priors<R> {
             .values
             .iter()
             .flat_map(|p| p.residual.iter())
-            .fold(R::zero(), |sum, &r| sum + (R::from_f64_impl(0.5) * r) * r)))
+            .fold(R::zero(), add_residual_cost)))
     }
 
     /// Visit every prior linearized at the values currently visible through `states`.
@@ -513,8 +595,45 @@ impl<R: Real> FrontalQr<R> {
     }
 }
 
-fn finite<R: Real>(matrix: &Mat<R>) -> bool {
+fn finite<R: Real>(matrix: MatRef<'_, R>) -> bool {
     (0..matrix.ncols()).all(|col| (0..matrix.nrows()).all(|row| matrix[(row, col)].is_finite()))
+}
+
+fn add_residual_cost<R: Real>(sum: R, &residual: &R) -> R {
+    sum + (R::from_f64_impl(0.5) * residual) * residual
+}
+
+fn accumulate_anchor<R: Real, T: Variable<Scalar = R>>(
+    a: MatRef<'_, R>,
+    residual: &mut [R],
+    jacobian: Option<MatMut<'_, R>>,
+    start: usize,
+    delta: &Tangent<T>,
+) -> Result<(), SolverError> {
+    if delta.iter().any(|v| !v.is_finite()) {
+        return Err(EvaluationError::InvalidEvaluation.into());
+    }
+    for row in 0..a.nrows() {
+        for col in 0..T::Dim::DIM {
+            residual[row] += a[(row, start + col)] * delta[col];
+        }
+    }
+    if let Some(mut jacobian) = jacobian {
+        let chart = T::right_jacobian_inverse(delta);
+        if chart.iter().any(|v| !v.is_finite()) {
+            return Err(EvaluationError::InvalidEvaluation.into());
+        }
+        for col in 0..T::Dim::DIM {
+            for row in 0..a.nrows() {
+                let mut value = R::zero();
+                for k in 0..T::Dim::DIM {
+                    value += a[(row, start + k)] * chart[(k, col)];
+                }
+                jacobian[(row, start + col)] = value;
+            }
+        }
+    }
+    Ok(())
 }
 
 struct Elimination<R: Real> {
@@ -573,7 +692,7 @@ impl<R: Real> Elimination<R> {
             let r = qr.matrix[(row, n)];
             sum + (R::from_f64_impl(0.5) * r) * r
         });
-        if !finite(a)
+        if !finite(a.as_ref())
             || b.iter().any(|v| !v.is_finite())
             || !constant.is_finite()
             || (0..m.min(removed)).any(|i| !qr.matrix[(i, i)].is_finite())
@@ -766,17 +885,8 @@ impl<R: Real> Marginalizer<R> {
             return Err(EvaluationError::InvalidEmission.into());
         }
         priors.linearize(states, &mut self.numeric.rows, layout, Some(affected))?;
-        // Keep a distinct pending buffer until publication. Recycle both on
-        // success and failure; capacity includes simultaneous active and pending priors.
-        priors.spare.reserve(absorbed_priors + 1);
-        let prior = priors.spare.pop().unwrap_or_default();
-        let new = priors.entries.insert(prior);
-        let mut pending = Pending {
-            states,
-            priors,
-            new: Some(new),
-            published: false,
-        };
+        let mut pending = Pending::begin(states, priors, absorbed_priors, true);
+        let new = pending.new.expect("pending prior");
         let prior = pending.priors.entries.get_mut(new).expect("pending prior");
         let (constant, rank) = self.numeric.reduce(removed_dof, options, prior)?;
         let report = MarginalizationReport {
@@ -918,12 +1028,90 @@ impl<R: Real> StateVisitor<R> for CaptureAnchors<'_> {
     }
 }
 
+struct CaptureMessageAnchors<'a, R> {
+    staged: Option<(RawKey, &'a mut Prior<R>)>,
+    jacobian: MatRef<'a, R>,
+    blocks: &'a [Block],
+    found: usize,
+}
+
+impl<R: Real> PointVisitor<R> for CaptureMessageAnchors<'_, R> {
+    type Error = SolverError;
+
+    fn pool<T: Variable<Scalar = R> + Clone>(
+        &mut self,
+        pool: &mut StatePool<T>,
+        points: &mut PoolPoints<T>,
+    ) -> Result<(), SolverError> {
+        pool.validate_point_swap(points.theta.len())?;
+        for block in self.blocks {
+            let Some(index) = pool.dense_index(block.id) else {
+                continue;
+            };
+            let index = index?;
+            if block.width != T::Dim::DIM {
+                return Err(EvaluationError::DimensionMismatch.into());
+            }
+            if let Some((key, prior)) = &mut self.staged {
+                let theta = &points.theta[index];
+                let published = &pool.published_values_mut()[index];
+                let inverse = theta.inverse();
+                for (value, residual) in [(published, &mut prior.b), (theta, &mut prior.residual)] {
+                    let delta = inverse.compose(value).log();
+                    accumulate_anchor::<R, T>(
+                        self.jacobian,
+                        residual,
+                        Some(prior.jacobian.as_mut()),
+                        block.offset,
+                        &delta,
+                    )?;
+                    if !finite(prior.jacobian.as_ref().subcols(block.offset, block.width)) {
+                        return Err(EvaluationError::InvalidEvaluation.into());
+                    }
+                }
+                pool.anchors.push(Anchor {
+                    prior: *key,
+                    state: StateKey::from_raw(block.id.0),
+                    column: block.offset,
+                    inverse,
+                });
+            } else {
+                self.found += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
 struct Pending<'a, S: StateSchema> {
     states: &'a mut S,
     priors: &'a mut Priors<S::Scalar>,
     new: Option<RawKey>,
     published: bool,
 }
+
+impl<'a, S: StateSchema> Pending<'a, S> {
+    fn begin(
+        states: &'a mut S,
+        priors: &'a mut Priors<S::Scalar>,
+        absorbed: usize,
+        insert: bool,
+    ) -> Self {
+        // Keep a distinct pending buffer and retain capacity for every recycled prior.
+        priors.spare.reserve(absorbed + usize::from(insert));
+        let new = insert.then(|| {
+            let prior = priors.spare.pop().unwrap_or_default();
+            priors.entries.insert(prior)
+        });
+        Self {
+            states,
+            priors,
+            new,
+            published: false,
+        }
+    }
+}
+
 impl<S: StateSchema> Drop for Pending<'_, S> {
     fn drop(&mut self) {
         if !self.published
@@ -936,11 +1124,14 @@ impl<S: StateSchema> Drop for Pending<'_, S> {
                     &mut self,
                     pool: &mut StatePool<T>,
                 ) -> Result<(), Infallible> {
-                    pool.anchors.retain(|a| a.prior != self.0);
+                    // Capture only appends, so unrelated anchors need no scan.
+                    while pool.anchors.last().is_some_and(|a| a.prior == self.0) {
+                        pool.anchors.pop();
+                    }
                     Ok(())
                 }
             }
-            self.states.visit(&mut Remove(key)).unwrap();
+            let Ok(()) = self.states.visit(&mut Remove(key));
             let prior = self.priors.entries.remove(key).expect("unpublished prior");
             self.priors.spare.push(prior);
         }
@@ -975,9 +1166,19 @@ struct DeleteStates<'a> {
 impl<R: Real> StateVisitor<R> for DeleteStates<'_> {
     type Error = Infallible;
     fn pool<T: Variable<Scalar = R>>(&mut self, pool: &mut StatePool<T>) -> Result<(), Infallible> {
-        pool.anchors
-            .retain(|a| !self.absorbed.contains(&FactorId(a.prior)));
+        DeleteAnchors(self.absorbed).pool(pool)?;
         pool.remove_selected(self.remove);
+        Ok(())
+    }
+}
+
+struct DeleteAnchors<'a>(&'a HashSet<FactorId>);
+
+impl<R: Real> StateVisitor<R> for DeleteAnchors<'_> {
+    type Error = Infallible;
+    fn pool<T: Variable<Scalar = R>>(&mut self, pool: &mut StatePool<T>) -> Result<(), Infallible> {
+        pool.anchors
+            .retain(|a| !self.0.contains(&FactorId(a.prior)));
         Ok(())
     }
 }
