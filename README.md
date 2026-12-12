@@ -10,8 +10,8 @@ and read estimates through typed keys.
 and batched factor insertion, cost evaluation, removal, and Gauss–Newton and
 Levenberg–Marquardt optimization work. Bulk square-root marginalization replaces selected states and
 their incident factors with internal manifold priors.
-Checked estimate replacement, selected joint covariance, and user-defined robust
-IRLS local models are supported.
+Checked estimate replacement, selected joint covariance, user-defined robust
+IRLS local models, and opt-in incremental Gauss–Newton updates are supported.
 
 ## Problem ownership and batch solvers
 
@@ -67,15 +67,12 @@ change or the affected keys are unknown, use `invalidate_all()` to request a
 full rebuild. Invalidation does not revalidate dependencies; removing and
 reinserting a factor validates its new dependencies.
 
-There is no journal-consuming incremental solver or Bayes tree yet, so edits
-remain pending until superseded by a rebuild marker.
-
 ### State-only checkpoints
 
 Ordinary `states! { States { poses: Pose, points: Point } }` declarations
 automatically support checkpoints when every listed variable implements `Clone`.
 Schemas containing non-cloneable variables still support ordinary graph operations;
-only checkpoint calls require `Clone`. `Variable` has no `Clone` bound.
+`Variable` itself has no `Clone` bound.
 Cloning must preserve the exact value independently of later mutations, including
 any application metadata; values are never reconstructed through group operations.
 
@@ -123,6 +120,69 @@ Checkpoint work is explicit. Ordinary key lookup remains unchanged; identity-saf
 rollback adds a generation-floor load on new-slot insertion and a load/maximum on
 removal. Rollback retains allocator high-water marks and may allocate. Use the
 state-only API when structure does not need restoring.
+
+## Incremental Gauss–Newton
+
+Use the usual `states!` and `factors!` declarations. State types must implement
+`Clone` so the solver can retain linearization points. Keep one solver with its
+`TrackedProblem` to reuse cached factor rows and a square-root elimination forest
+(Bayes tree). Each successful update consumes pending edits and takes **one**
+Gauss–Newton step. `update` publishes every estimate:
+
+```rust,ignore
+let mut incremental = fagra::IncrementalGaussNewton::<States>::new();
+let work = incremental.update(&mut tracked, &Default::default())?;
+let estimate = tracked.get(x)?;
+```
+
+### Selected estimates and cached covariance
+
+Use `SelectedSession` when only a few estimates are needed each update. It owns
+the tracked graph and solver. Set elimination groups per live state key (default
+`0`, lower groups go first). Set relinearization limits per state family using a
+live sample key and a `Tangent<T>` of positive, finite limits in that family's units.
+
+```rust,ignore
+let mut session = fagra::SelectedSession::new(tracked, incremental);
+session.set_ordering_group(alignment, 1)?;
+session.set_relinearization_threshold(alignment, alignment_limits)?;
+let options = fagra::IncrementalOptions {
+    relinearization: fagra::Relinearization::Thresholds,
+    ..Default::default()
+};
+let requested = [current.block_id(), alignment.block_id()];
+let work = session.update_selected(&options, &requested)?;
+let estimate = session.estimate(current)?;
+let covariance = session.joint_covariance_view(&requested)?;
+```
+
+The default `Relinearization::Full` refreshes every moved point. When reusing a
+partially solved model it first backsolves the entire forest, even if the next request is
+small. `Thresholds` checks only blocks from the last estimate backsolve
+(including ancestors): it refreshes on any coordinate reaching its limit, or
+on any motion for families without limits. Unchecked motion can defer
+relinearization; see `work.prior_blocks_solved` and `work.historical_unchecked`.
+
+Pending edits make session estimates and cached covariance stale. Even on a
+current session, `estimate` returns `KeyError::Stale` for live, unpublished keys.
+`materialize_all()` publishes the rest without taking another nonlinear step.
+Use it while the model is current, before requesting a rebuild with
+`invalidate_all()` or changing the ordering group or rank tolerance. Rebuilds
+start from published values. After a numerical failure, the all-output solver
+rebuilds on retry; in a selected session call `restart_from_published()` before
+retrying. Restart preserves pending edits and discards unpublished estimates.
+`into_published_problem()` returns those values and edits even after a failure.
+
+`joint_covariance_view` uses the undamped cached model. It returns blocks
+in request order in the right-tangent charts of the model's solved estimates,
+including unpublished ones. Work follows the requested ancestor paths without
+evaluating factors or publishing estimates. For all-output updates use
+`incremental.joint_covariance_view(&mut tracked, &requested)` on the same
+solver and graph, with no pending edits.
+
+[The rolling example](examples/incremental.rs) defaults to batch `DenseQr` with
+fresh covariance. Run `cargo run --release --example incremental -- 10 4 100 selected`
+for [selected updates, cached covariance, and leaf retirement](examples/incremental/selected.rs).
 
 ## Quick start: one scalar and one prior
 
@@ -613,12 +673,18 @@ The default `optimize()` method still uses normal-equation Cholesky.
 
 `marginalize_with` accepts `MarginalizationOptions` for the relative numerical rank
 tolerance. Empty batches can be retired explicitly with `remove_batch`.
-This first implementation scans graph metadata and uses a dense affected front;
-it reuses planning, QR, and prior storage for allocation-free warm calls within
-retained capacities, but is not an incremental sparse marginalizer. See
-[the internal design](docs/internals.md#square-root-marginalization) for semantics
+Bulk marginalization scans graph metadata and uses a dense affected front. It
+reuses planning, QR, and prior storage for allocation-free warm calls within
+retained capacities. See [the internal design](docs/internals.md#square-root-marginalization) for semantics
 and scaling limits, and [marginalization performance](docs/marginalization-performance.md)
 for before/after measurements and allocation checks.
+
+With a current incremental model, `retire_leaf` transfers cached elimination
+rows to a graph-owned prior and keeps the surviving model current. The block
+must be a leaf and own all its incident factors. An empty outgoing message
+spanning multiple separator blocks also requires bulk elimination. For unsupported structure, use
+bulk `TrackedProblem::marginalize`; the next update rebuilds. From a selected session,
+materialize with `try_into_problem()`, marginalize the returned graph, then start a new session.
 
 ## Shared evaluation and further reading
 
