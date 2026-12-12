@@ -6,9 +6,70 @@ use faer_ext::nalgebra::DimName;
 
 use crate::{
     BlockId, EvaluationError, KeyError, ProblemChange, Real, SolverError, StateKey, Variable,
-    states::{IncrementalStates, PointVisitor, PoolPoints},
+    marginalization::MatrixBuffer,
+    states::{IncrementalStates, PointVisitor, PoolPoints, StateSchema, StateVisitor},
     storage::StatePool,
 };
+
+/// Compute the untransposed chart Jacobian for one live block.
+pub(crate) fn right_jacobian<S: StateSchema>(
+    states: &mut S,
+    key: BlockId,
+    delta: &[S::Scalar],
+    out: &mut MatrixBuffer<S::Scalar>,
+) -> Result<(), SolverError> {
+    struct Resolve<'a, R> {
+        key: BlockId,
+        delta: &'a [R],
+        out: &'a mut MatrixBuffer<R>,
+        found: bool,
+    }
+
+    impl<R: Real> StateVisitor<R> for Resolve<'_, R> {
+        type Error = SolverError;
+
+        fn pool<T: Variable<Scalar = R>>(
+            &mut self,
+            pool: &mut StatePool<T>,
+        ) -> Result<(), Self::Error> {
+            let Some(valid) = pool.validate(self.key) else {
+                return Ok(());
+            };
+            valid?;
+            let width = T::Dim::DIM;
+            if self.delta.len() != width {
+                return Err(EvaluationError::DimensionMismatch.into());
+            }
+            if self.delta.iter().any(|value| !value.is_finite()) {
+                return Err(EvaluationError::InvalidEvaluation.into());
+            }
+            let jacobian = T::right_jacobian(&T::tangent_from_slice(self.delta));
+            if jacobian.iter().any(|value| !value.is_finite()) {
+                return Err(EvaluationError::InvalidEvaluation.into());
+            }
+            self.out.resize(width, width);
+            for col in 0..width {
+                for row in 0..width {
+                    self.out[(row, col)] = jacobian[(row, col)];
+                }
+            }
+            self.found = true;
+            Ok(())
+        }
+    }
+
+    let mut resolve = Resolve {
+        key,
+        delta,
+        out,
+        found: false,
+    };
+    states.visit(&mut resolve)?;
+    if !resolve.found {
+        return Err(KeyError::ForeignSolver.into());
+    }
+    Ok(())
+}
 
 pub(super) fn seed<S: IncrementalStates>(states: &mut S, points: &mut S::Points) {
     struct Seed;
@@ -193,11 +254,47 @@ pub(super) fn publish<'d, S: IncrementalStates>(
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../examples/slam/geometry.rs"]
+mod geometry;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{StateStore, variable::test_support::Vector};
 
     crate::states! { States { scalars: Vector<1>, pairs: Vector<2> } }
+
+    #[test]
+    fn right_jacobian_preserves_se3_chart_orientation() -> Result<(), SolverError> {
+        use super::geometry::Pose;
+        crate::states! { PoseStates { scalars: Vector<1>, poses: Pose } }
+
+        let mut states = PoseStates::default();
+        let pose = states.poses.insert(Pose::identity());
+        let key = pose.block_id();
+        let mut out = MatrixBuffer::default();
+        right_jacobian(&mut states, key, &[2.0, 0.0, 0.0, 0.0, 0.0, 0.0], &mut out)?;
+        assert_eq!((out.nrows(), out.ncols()), (6, 6));
+        assert_eq!(out[(1, 5)], 1.0);
+        assert_eq!(out[(5, 1)], 0.0);
+
+        assert!(matches!(
+            right_jacobian(&mut states, key, &[0.0], &mut out),
+            Err(SolverError::Evaluation(EvaluationError::DimensionMismatch))
+        ));
+        assert!(matches!(
+            right_jacobian(&mut states, key, &[f64::NAN; 6], &mut out),
+            Err(SolverError::Evaluation(EvaluationError::InvalidEvaluation))
+        ));
+        states.poses.remove(pose)?;
+        assert!(matches!(
+            right_jacobian(&mut states, key, &[0.0; 6], &mut out),
+            Err(SolverError::Key(KeyError::Stale))
+        ));
+        assert_eq!(out[(1, 5)], 1.0);
+        Ok(())
+    }
 
     #[test]
     fn replay_publication_and_retirement_keep_points_aligned() -> Result<(), SolverError> {
