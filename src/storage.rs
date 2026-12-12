@@ -268,7 +268,16 @@ impl<T: Variable> StatePool<T> {
     }
 
     pub(crate) fn validate(&self, id: BlockId) -> Option<Result<(), KeyError>> {
-        (id.0.pool == self.entries.id).then(|| self.entries.index(id.0).map(|_| ()))
+        self.dense_index(id).map(|index| index.map(drop))
+    }
+
+    pub(crate) fn dense_index(&self, id: BlockId) -> Option<Result<usize, KeyError>> {
+        (id.0.pool == self.entries.id).then(|| self.entries.index(id.0))
+    }
+
+    pub(crate) fn published_values_mut(&mut self) -> &mut [T] {
+        assert!(!self.trial_active);
+        &mut self.entries.values
     }
 
     fn current_values(&self) -> &[T] {

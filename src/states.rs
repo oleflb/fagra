@@ -160,11 +160,15 @@ pub trait IncrementalStates: StateSchema {
 #[doc(hidden)]
 pub struct PoolPoints<T> {
     pub(crate) theta: Vec<T>,
+    pub(crate) staged: Vec<(usize, T)>,
 }
 
 impl<T> Default for PoolPoints<T> {
     fn default() -> Self {
-        Self { theta: Vec::new() }
+        Self {
+            theta: Vec::new(),
+            staged: Vec::new(),
+        }
     }
 }
 

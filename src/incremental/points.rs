@@ -1,0 +1,257 @@
+#![allow(dead_code, reason = "The incremental solver will consume this API")]
+
+use std::convert::Infallible;
+
+use faer_ext::nalgebra::DimName;
+
+use crate::{
+    BlockId, EvaluationError, KeyError, ProblemChange, Real, SolverError, StateKey, Variable,
+    states::{IncrementalStates, PointVisitor, PoolPoints},
+    storage::StatePool,
+};
+
+pub(super) fn seed<S: IncrementalStates>(states: &mut S, points: &mut S::Points) {
+    struct Seed;
+    impl<R: Real> PointVisitor<R> for Seed {
+        type Error = Infallible;
+
+        fn pool<T: Variable<Scalar = R> + Clone>(
+            &mut self,
+            pool: &mut StatePool<T>,
+            points: &mut PoolPoints<T>,
+        ) -> Result<(), Self::Error> {
+            pool.published_values_mut().clone_into(&mut points.theta);
+            Ok(())
+        }
+    }
+    let Ok(()) = states.visit_points(points, &mut Seed);
+}
+
+/// Replay one state edit. Call in journal order; use `seed` for a rebuild instead.
+/// If replay fails, rebuild before retrying: earlier edits may already have changed `theta`.
+pub(super) fn sync<S: IncrementalStates>(
+    states: &mut S,
+    points: &mut S::Points,
+    change: ProblemChange,
+) -> Result<(), SolverError> {
+    match change {
+        ProblemChange::StateAdded(key) => apply_edit(states, points, key, Edit::Add),
+        ProblemChange::StateSet(key) => apply_edit(states, points, key, Edit::Reset),
+        _ => Ok(()),
+    }
+}
+
+/// Remove a live state and its point together. The retirement caller handles factors and priors.
+pub(super) fn swap_remove<S: IncrementalStates>(
+    states: &mut S,
+    points: &mut S::Points,
+    key: BlockId,
+) -> Result<(), SolverError> {
+    apply_edit(states, points, key, Edit::Remove)
+}
+
+enum Edit {
+    Add,
+    Reset,
+    Remove,
+}
+
+fn apply_edit<S: IncrementalStates>(
+    states: &mut S,
+    points: &mut S::Points,
+    key: BlockId,
+    edit: Edit,
+) -> Result<(), SolverError> {
+    struct Apply {
+        key: BlockId,
+        edit: Edit,
+        found: bool,
+    }
+    impl<R: Real> PointVisitor<R> for Apply {
+        type Error = SolverError;
+
+        fn pool<T: Variable<Scalar = R> + Clone>(
+            &mut self,
+            pool: &mut StatePool<T>,
+            points: &mut PoolPoints<T>,
+        ) -> Result<(), Self::Error> {
+            let Some(index) = pool.dense_index(self.key) else {
+                return Ok(());
+            };
+            let index = index?;
+            match self.edit {
+                Edit::Add if index == points.theta.len() => {
+                    let value = pool.published_values_mut()[index].clone();
+                    points.theta.push(value);
+                }
+                Edit::Add => return Err(EvaluationError::DimensionMismatch.into()),
+                Edit::Reset => points
+                    .theta
+                    .get_mut(index)
+                    .ok_or(EvaluationError::DimensionMismatch)?
+                    .clone_from(&pool.published_values_mut()[index]),
+                Edit::Remove => {
+                    pool.validate_point_swap(points.theta.len())?;
+                    let published = pool.remove(StateKey::from_raw(self.key.0))?;
+                    let theta = points.theta.swap_remove(index);
+                    drop((published, theta));
+                }
+            }
+            self.found = true;
+            Ok(())
+        }
+    }
+
+    let mut apply = Apply {
+        key,
+        edit,
+        found: false,
+    };
+    states.visit_points(points, &mut apply)?;
+    if !apply.found {
+        return Err(KeyError::ForeignSolver.into());
+    }
+    Ok(())
+}
+
+/// Publish selected estimates only after every requested retraction has been checked.
+/// Keep replaced values in scratch until the next staging pass so commit runs no destructors.
+pub(super) fn publish<'d, S: IncrementalStates>(
+    states: &mut S,
+    points: &mut S::Points,
+    keys: &[BlockId],
+    delta: impl Fn(BlockId) -> &'d [S::Scalar],
+) -> Result<(), SolverError> {
+    struct Stage<'a, D> {
+        keys: &'a [BlockId],
+        delta: D,
+        count: usize,
+    }
+    impl<'d, R: Real, D: Fn(BlockId) -> &'d [R]> PointVisitor<R> for Stage<'_, D> {
+        type Error = SolverError;
+
+        fn pool<T: Variable<Scalar = R> + Clone>(
+            &mut self,
+            pool: &mut StatePool<T>,
+            points: &mut PoolPoints<T>,
+        ) -> Result<(), Self::Error> {
+            points.staged.clear();
+            pool.validate_point_swap(points.theta.len())?;
+            for &key in self.keys {
+                let Some(index) = pool.dense_index(key) else {
+                    continue;
+                };
+                let index = index?;
+                let delta = (self.delta)(key);
+                if delta.len() != T::Dim::DIM {
+                    return Err(EvaluationError::DimensionMismatch.into());
+                }
+                if delta.iter().any(|value| !value.is_finite()) {
+                    return Err(EvaluationError::InvalidEvaluation.into());
+                }
+                let theta = &points.theta[index];
+                let value = theta.retract(&T::tangent_from_slice(delta));
+                if theta.local(&value).iter().any(|value| !value.is_finite()) {
+                    return Err(EvaluationError::InvalidEvaluation.into());
+                }
+                points.staged.push((index, value));
+                self.count += 1;
+            }
+            Ok(())
+        }
+    }
+
+    struct Commit;
+    impl<R: Real> PointVisitor<R> for Commit {
+        type Error = Infallible;
+
+        fn pool<T: Variable<Scalar = R> + Clone>(
+            &mut self,
+            pool: &mut StatePool<T>,
+            points: &mut PoolPoints<T>,
+        ) -> Result<(), Self::Error> {
+            let published = pool.published_values_mut();
+            for (index, value) in &mut points.staged {
+                std::mem::swap(&mut published[*index], value);
+            }
+            Ok(())
+        }
+    }
+
+    let mut stage = Stage {
+        keys,
+        delta,
+        count: 0,
+    };
+    states.visit_points(points, &mut stage)?;
+    if stage.count != keys.len() {
+        return Err(KeyError::ForeignSolver.into());
+    }
+    drop(stage);
+    let Ok(()) = states.visit_points(points, &mut Commit);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{StateStore, variable::test_support::Vector};
+
+    crate::states! { States { scalars: Vector<1>, pairs: Vector<2> } }
+
+    #[test]
+    fn replay_publication_and_retirement_keep_points_aligned() -> Result<(), SolverError> {
+        let mut states = States::default();
+        let first = states.scalars.insert(Vector::identity());
+        let pair = states.pairs.insert(Vector::identity());
+        let mut points = <States as IncrementalStates>::Points::default();
+        seed(&mut states, &mut points);
+
+        let value = |coordinate| Vector::exp(&Vector::tangent_from_slice(&[coordinate]));
+        states.scalars.set(first, value(4.0))?;
+        let second = states.scalars.insert(value(5.0));
+        let reset = ProblemChange::StateSet(first.block_id());
+        let add = ProblemChange::StateAdded(second.block_id());
+        sync(&mut states, &mut points, reset)?;
+        sync(&mut states, &mut points, add)?;
+
+        let keys = [first.block_id(), pair.block_id()];
+        let result = publish(&mut states, &mut points, &keys, |key| match key {
+            key if key == first.block_id() => &[2.0],
+            _ => &[0.0, f64::NAN],
+        });
+        assert!(matches!(
+            result,
+            Err(SolverError::Evaluation(EvaluationError::InvalidEvaluation))
+        ));
+        assert_eq!(states.get(first)?.log()[0], 4.0);
+        assert_eq!(states.get(pair)?.log().as_slice(), &[0.0, 0.0]);
+
+        publish(&mut states, &mut points, &[first.block_id()], |_| &[3.0])?;
+        assert_eq!(states.get(first)?.log()[0], 7.0);
+        assert_eq!(states.get(second)?.log()[0], 5.0);
+        let Ok(()) = states.visit_points(&mut points, &mut CheckRetained(first.block_id()));
+        swap_remove(&mut states, &mut points, first.block_id())?;
+        publish(&mut states, &mut points, &[second.block_id()], |_| &[4.0])?;
+        assert_eq!(states.get(second)?.log()[0], 9.0);
+        assert!(matches!(states.get(first), Err(KeyError::Stale)));
+        Ok(())
+    }
+
+    struct CheckRetained(BlockId);
+    impl PointVisitor<f64> for CheckRetained {
+        type Error = Infallible;
+
+        fn pool<T: Variable<Scalar = f64> + Clone>(
+            &mut self,
+            pool: &mut StatePool<T>,
+            points: &mut PoolPoints<T>,
+        ) -> Result<(), Self::Error> {
+            if pool.dense_index(self.0).is_some() {
+                assert_eq!(points.staged.len(), 1);
+                assert_eq!(points.staged[0].1.log()[0], 4.0);
+            }
+            Ok(())
+        }
+    }
+}
