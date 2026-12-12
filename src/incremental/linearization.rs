@@ -58,18 +58,8 @@ impl<R: Real> GaussianFactor<R> {
         id: FactorId,
         scratch: &mut GaussianScratch<R>,
     ) -> Result<(), SolverError> {
-        let mut collect = Collect {
-            states,
-            id,
-            scratch,
-            found: false,
-        };
-        factors.visit(&mut collect)?;
-        if !collect.found {
-            return Err(KeyError::ForeignSolver.into());
-        }
-        scratch.take_rows(self)?;
-        Ok(())
+        scratch.collect(states, factors, id)?;
+        scratch.take_rows(self).map_err(Into::into)
     }
 }
 
@@ -81,13 +71,41 @@ struct Collect<'a, S, R> {
 }
 
 impl<R: Real> GaussianScratch<R> {
+    pub(super) fn collect<S: StateSchema<Scalar = R>, F: FactorSchema<S, Scalar = R>>(
+        &mut self,
+        states: &mut S,
+        factors: &mut F,
+        id: FactorId,
+    ) -> Result<(), SolverError> {
+        let mut collect = Collect {
+            states,
+            id,
+            scratch: self,
+            found: false,
+        };
+        factors.visit(&mut collect)?;
+        if !collect.found {
+            return Err(KeyError::ForeignSolver.into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn row_entries(&self) -> usize {
+        self.rows.values.len()
+    }
+
     pub(super) fn take_rows(&mut self, out: &mut GaussianFactor<R>) -> Result<(), EvaluationError> {
         let dimension = self.layout.dimension;
         out.stride = dimension
             .checked_add(1)
             .ok_or(EvaluationError::DimensionMismatch)?;
         std::mem::swap(&mut out.columns, &mut self.layout.blocks);
-        std::mem::swap(&mut out.rows, &mut self.rows.values);
+        // A small factor must not take the scratch capacity needed by the next large factor.
+        if out.rows.capacity() == self.rows.values.capacity() {
+            std::mem::swap(&mut out.rows, &mut self.rows.values);
+        } else {
+            out.rows.clone_from(&self.rows.values);
+        }
         Ok(())
     }
 

@@ -17,6 +17,8 @@ use crate::{
     tracked::InsertionOrder,
 };
 
+const ROW_SPARE_LOOKBACK: usize = 32;
+
 pub(super) struct Cache<R> {
     pub(super) index: GraphIndex,
     pub(super) rows: HashMap<FactorId, GaussianFactor<R>>,
@@ -110,9 +112,27 @@ impl<R: Real> Cache<R> {
         factors: &mut F,
         id: FactorId,
     ) -> Result<Option<BlockId>, SolverError> {
-        let mut rows = self.spare_rows.pop().unwrap_or_default();
-        rows.collect(states, factors, id, &mut self.scratch)?;
+        self.scratch.collect(states, factors, id)?;
+        let mut rows = self.take_spare_rows(self.scratch.row_entries());
+        self.scratch.take_rows(&mut rows)?;
         self.register(id, rows)
+    }
+
+    pub(super) fn take_spare_rows(&mut self, entries: usize) -> GaussianFactor<R> {
+        let best = self
+            .spare_rows
+            .iter()
+            .enumerate()
+            .rev()
+            .take(ROW_SPARE_LOOKBACK)
+            .min_by_key(|(_, spare)| {
+                let capacity = spare.rows.capacity();
+                (capacity < entries, capacity.abs_diff(entries))
+            })
+            .map(|(index, _)| index);
+        best.map_or_else(GaussianFactor::default, |index| {
+            self.spare_rows.swap_remove(index)
+        })
     }
 
     pub(super) fn register(

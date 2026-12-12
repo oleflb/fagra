@@ -142,7 +142,8 @@ impl<S: IncrementalStates> IncrementalGaussNewton<S> {
                 }
                 cache.remove_block(leaf);
                 if let Some(id) = replacement_id {
-                    let spare = cache.spare_rows.pop().unwrap_or_default();
+                    // This spare stages the message on the next retirement.
+                    let spare = cache.take_spare_rows(scratch.replacement.rows.len());
                     let rows = std::mem::replace(&mut scratch.replacement, spare);
                     cache
                         .register(id, rows)
