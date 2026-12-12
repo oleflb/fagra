@@ -59,9 +59,16 @@ let problem = tracked.into_inner();
 
 Batch solving invalidates the tracked numerical model before evaluation, including
 on errors or unwinding. Successful nonempty marginalization also requests a rebuild.
-`changes()` exposes the pending journal read-only; `invalidate_all()` marks external
-changes to shared evaluator data. There is no journal-consuming incremental solver
-or Bayes tree yet, so edits remain pending until superseded by a rebuild marker.
+`changes()` exposes the pending journal read-only. When evaluator data changes but
+variable dependencies stay the same, `invalidate_factor(key)` records a
+`ProblemChange::FactorInvalidated` for a live ordinary factor or batch payload.
+For shared batch data, invalidate each affected payload key. If dependencies
+change or the affected keys are unknown, use `invalidate_all()` to request a
+full rebuild. Invalidation does not revalidate dependencies; removing and
+reinserting a factor validates its new dependencies.
+
+There is no journal-consuming incremental solver or Bayes tree yet, so edits
+remain pending until superseded by a rebuild marker.
 
 ### State-only checkpoints
 

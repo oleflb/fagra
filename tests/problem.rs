@@ -36,8 +36,21 @@ fn batch_solvers_share_a_problem_and_tracking_records_only_successful_edits() {
             ProblemChange::StateSet(x.block_id())
         ]
     );
-    let foreign = Problem::<States<f64>, Factors<f64>>::new().add(Scalar(0.));
+    tracked.invalidate_factor(prior).unwrap();
+    assert_eq!(
+        tracked.changes().last(),
+        Some(&ProblemChange::FactorInvalidated(prior.factor_id()))
+    );
+    let mut other = Problem::<States<f64>, Factors<f64>>::new();
+    let foreign = other.add(Scalar(0.));
+    let foreign_prior = other
+        .add_factor(Prior {
+            variable: foreign,
+            measurement: 0.,
+        })
+        .unwrap();
     let before = tracked.changes().to_vec();
+    assert!(tracked.invalidate_factor(foreign_prior).is_err());
     assert_eq!(
         tracked
             .with_factor(prior, |factor, _| factor.measurement)
@@ -83,6 +96,7 @@ fn batch_solvers_share_a_problem_and_tracking_records_only_successful_edits() {
         Some(&ProblemChange::FactorRemoved(prior.factor_id()))
     );
     let before = tracked.changes().to_vec();
+    assert!(tracked.invalidate_factor(prior).is_err());
     assert!(tracked.remove_factor(prior).is_err());
     assert_eq!(tracked.changes(), before);
     let y = tracked.add(Scalar(2.));
@@ -175,9 +189,15 @@ fn tracked_batch_payloads_have_independent_identities() {
         .unwrap();
     assert_eq!(cov[(0, 0)], 1.);
     assert!((problem.get(x).unwrap().0 - 3.).abs() < 1e-7);
+    problem.invalidate_factor(key).unwrap();
+    assert_eq!(
+        problem.changes().last(),
+        Some(&ProblemChange::FactorInvalidated(key.factor_id()))
+    );
     problem.remove_factor(key).unwrap();
     problem.remove_batch(batch).unwrap();
     let before = problem.changes().to_vec();
+    assert!(problem.invalidate_factor(key).is_err());
     assert!(
         problem
             .add_factor_to(

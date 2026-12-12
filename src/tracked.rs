@@ -19,6 +19,8 @@ pub enum ProblemChange {
     FactorAdded(FactorId),
     /// A factor was removed.
     FactorRemoved(FactorId),
+    /// One factor's numerical contribution is stale; its dependencies are unchanged.
+    FactorInvalidated(FactorId),
     /// Cached models must be reconstructed from the current problem.
     Rebuild,
 }
@@ -26,7 +28,8 @@ pub enum ProblemChange {
 /// An owning, opt-in change journal around a [`Problem`].
 ///
 /// Mutations go through this wrapper; there is deliberately no mutable dereference.
-/// Changes to externally shared evaluator data require [`Self::invalidate_all`].
+/// Report changes to externally shared evaluator data with [`Self::invalidate_factor`]
+/// or [`Self::invalidate_all`].
 /// No incremental numerical solver is implemented yet.
 ///
 /// Mutable access cannot bypass the journal:
@@ -84,7 +87,10 @@ impl<S: StateSchema, F: FactorSchema<S, Scalar = S::Scalar>> TrackedProblem<S, F
         &self.changes
     }
 
-    /// Invalidate cached information, including externally changed evaluator data.
+    /// Request a full rebuild, superseding pending changes.
+    ///
+    /// Use this if dependencies changed or the affected factor keys are unknown.
+    /// This does not revalidate dependencies.
     pub fn invalidate_all(&mut self) {
         self.changes.clear();
         self.changes.push(ProblemChange::Rebuild);
@@ -176,6 +182,22 @@ impl<S: StateSchema, F: FactorSchema<S, Scalar = S::Scalar>> TrackedProblem<S, F
         self.changes
             .push(ProblemChange::FactorAdded(key.factor_id()));
         Ok(key)
+    }
+
+    /// Mark one live ordinary or batched factor's numerical contribution stale.
+    ///
+    /// Use this after evaluator data changes with unchanged variable dependencies.
+    /// For shared batch data, invalidate each affected payload key or use
+    /// [`Self::invalidate_all`]. Use a full rebuild if dependencies change.
+    /// Invalid keys leave the journal unchanged. No evaluator is called.
+    pub fn invalidate_factor<T>(&mut self, key: FactorKey<T>) -> Result<(), KeyError>
+    where
+        F: FactorStore<S, T, Scalar = S::Scalar>,
+    {
+        self.problem.with_factor(key, |_, _| ())?;
+        self.changes
+            .push(ProblemChange::FactorInvalidated(key.factor_id()));
+        Ok(())
     }
 
     /// Remove a factor without exposing mutable graph access.
