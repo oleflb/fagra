@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Tangent, storage::PoolAccess};
+use crate::{Tangent, storage::PoolAccess, variable::test_support::Vector};
 use faer_ext::nalgebra::{DMatrix, DVector};
 
 impl<R: Real> Elimination<R> {
@@ -121,6 +121,15 @@ fn qr_keeps_directions_lost_by_normal_equations() {
 
 crate::states! { PoseStates { poses: Pose } }
 
+impl Clone for Pose {
+    fn clone(&self) -> Self {
+        Self {
+            rotation: self.rotation,
+            translation: self.translation,
+        }
+    }
+}
+
 #[test]
 fn manifold_prior_uses_the_current_chart_derivative() {
     let mut states = PoseStates::default();
@@ -174,4 +183,161 @@ fn manifold_prior_uses_the_current_chart_derivative() {
             near(derivative[row], analytical[(row, column)], 1e-8);
         }
     }
+}
+
+crate::states! { RetirementStates { scalars: Vector<1> } }
+
+#[test]
+fn cached_message_failure_preserves_old_prior_and_allows_retry() -> Result<(), SolverError> {
+    struct SetTheta([f64; 2]);
+    impl PointVisitor<f64> for SetTheta {
+        type Error = Infallible;
+
+        fn pool<T: Variable<Scalar = f64> + Clone>(
+            &mut self,
+            _: &mut StatePool<T>,
+            points: &mut PoolPoints<T>,
+        ) -> Result<(), Infallible> {
+            points.theta.clear();
+            for value in self.0 {
+                let mut tangent = T::identity().log();
+                tangent.fill(value);
+                points.theta.push(T::exp(&tangent));
+            }
+            Ok(())
+        }
+    }
+
+    let mut states = RetirementStates::default();
+    let pool: &mut StatePool<Vector<1>> = states.pool_mut();
+    let first = pool.insert(Vector::exp(&Vector::tangent_from_slice(&[2.0])));
+    let second = pool.insert(Vector::exp(&Vector::tangent_from_slice(&[4.0])));
+    let blocks = [
+        Block {
+            id: first.block_id(),
+            offset: 0,
+            width: 1,
+        },
+        Block {
+            id: second.block_id(),
+            offset: 1,
+            width: 1,
+        },
+    ];
+    let mut points = <RetirementStates as IncrementalStates>::Points::default();
+    let valid_theta = [10.0, 20.0];
+    let Ok(()) = states.visit_points(&mut points, &mut SetTheta(valid_theta));
+    let mut priors = Priors::default();
+    let mut separator_ids = HashSet::new();
+    let message = faer::mat![[1.0, 1.0, 2.0]];
+    let old = priors
+        .replace_from_message(
+            &mut states,
+            &mut points,
+            (&blocks, message.as_ref(), 4.0),
+            &HashSet::new(),
+            &mut separator_ids,
+        )?
+        .expect("nonempty prior");
+    let absorbed = HashSet::from([old]);
+
+    let overflow = faer::mat![[1.0, 1e200]];
+    let published_overflow = faer::mat![[1e154, 0.0]];
+    for (theta, message, separator) in [
+        ([10.0, f64::INFINITY], message.as_ref(), &blocks[..]),
+        ([0.0, 20.0], published_overflow.as_ref(), &blocks[..1]),
+        (valid_theta, overflow.as_ref(), &blocks[..1]),
+    ] {
+        let Ok(()) = states.visit_points(&mut points, &mut SetTheta(theta));
+        let error = priors.replace_from_message(
+            &mut states,
+            &mut points,
+            (separator, message, 7.0),
+            &absorbed,
+            &mut separator_ids,
+        );
+        assert!(matches!(
+            error,
+            Err(SolverError::Evaluation(EvaluationError::InvalidEvaluation))
+        ));
+        let pool: &StatePool<Vector<1>> = states.pool();
+        assert_eq!(pool.get(first)?.log()[0], 2.0);
+        assert_eq!(pool.get(second)?.log()[0], 4.0);
+        assert_eq!(pool.anchors.len(), 2);
+        assert!(pool.anchors.iter().all(|anchor| anchor.prior == old.0));
+        assert_eq!(priors.entries.values.len(), 1);
+        assert_eq!(priors.constant, 4.0);
+        assert_eq!(priors.cost(&mut states)?, 242.0);
+    }
+
+    let replacement = faer::mat![[2.0, 1.0, 3.0]];
+    let new = priors
+        .replace_from_message(
+            &mut states,
+            &mut points,
+            (&blocks, replacement.as_ref(), 7.0),
+            &absorbed,
+            &mut separator_ids,
+        )?
+        .expect("nonempty prior");
+    assert!(matches!(priors.entries.get(old.0), Err(KeyError::Stale)));
+    let pool: &StatePool<Vector<1>> = states.pool();
+    assert_eq!(pool.anchors.len(), 2);
+    assert!(pool.anchors.iter().all(|anchor| anchor.prior == new.0));
+    let prior = priors.entries.get(new.0)?;
+    assert_eq!(prior.residual, [3.0]);
+    assert_eq!(prior.jacobian[(0, 0)], 2.0);
+    assert_eq!(prior.jacobian[(0, 1)], 1.0);
+    assert_eq!(priors.constant, 11.0);
+    assert_eq!(priors.cost(&mut states)?, 420.5);
+    Ok(())
+}
+
+#[test]
+fn cached_pose_message_rejects_published_jacobian_overflow() -> Result<(), SolverError> {
+    struct SetIdentity;
+    impl PointVisitor<f64> for SetIdentity {
+        type Error = Infallible;
+
+        fn pool<T: Variable<Scalar = f64> + Clone>(
+            &mut self,
+            _: &mut StatePool<T>,
+            points: &mut PoolPoints<T>,
+        ) -> Result<(), Infallible> {
+            points.theta.push(T::identity());
+            Ok(())
+        }
+    }
+
+    let mut states = PoseStates::default();
+    let pool: &mut StatePool<Pose> = states.pool_mut();
+    let offset = Tangent::<Pose>::from_column_slice(&[0.0, 4.0, 0.0, 0.0, 0.0, 0.0]);
+    let pose = pool.insert(Pose::exp(&offset));
+    let mut points = <PoseStates as IncrementalStates>::Points::default();
+    let Ok(()) = states.visit_points(&mut points, &mut SetIdentity);
+    let blocks = [Block {
+        id: pose.block_id(),
+        offset: 0,
+        width: 6,
+    }];
+    // The y-offset leaves the x residual zero and couples it to rotation with a coefficient of 2.
+    let message = faer::mat![[1e308, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]];
+    let mut priors = Priors::default();
+    let result = priors.replace_from_message(
+        &mut states,
+        &mut points,
+        (&blocks, message.as_ref(), 1.0),
+        &HashSet::new(),
+        &mut HashSet::new(),
+    );
+    assert!(matches!(
+        result,
+        Err(SolverError::Evaluation(EvaluationError::InvalidEvaluation))
+    ));
+    let pool: &StatePool<Pose> = states.pool();
+    assert_eq!(pool.get(pose)?.log(), offset);
+    assert!(pool.anchors.is_empty());
+    assert!(priors.entries.values.is_empty());
+    assert_eq!(priors.constant, 0.0);
+    Ok(())
 }
