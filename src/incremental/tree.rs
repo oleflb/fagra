@@ -15,13 +15,20 @@ use crate::{
     optimization::Block,
 };
 
-use super::{elimination::Front, index::GraphIndex, linearization::GaussianFactor};
+use super::{
+    elimination::{ColumnNorm, Front},
+    index::GraphIndex,
+    linearization::GaussianFactor,
+};
 
 struct Node<R: Real> {
     parent: Option<BlockId>,
     child_position: usize,
     children: Vec<BlockId>,
     separator: Vec<Block>,
+    /// Where this front contributed its projected norms, in separator order.
+    projection_slots: Vec<usize>,
+    projections: Projections<R>,
     front: Front<R>,
     delta: Vec<R>,
 }
@@ -33,8 +40,22 @@ impl<R: Real> Default for Node<R> {
             child_position: 0,
             children: Vec::new(),
             separator: Vec::new(),
+            projection_slots: Vec::new(),
+            projections: Projections::default(),
             front: Front::default(),
             delta: Vec::new(),
+        }
+    }
+}
+
+impl<R: Real> Node<R> {
+    fn remove_projections(&mut self, nodes: &mut HashMap<BlockId, Self>) {
+        for (col, slot) in self.separator.iter().zip(self.projection_slots.drain(..)) {
+            nodes
+                .get_mut(&col.id)
+                .expect("live separator")
+                .projections
+                .remove(slot, col.width);
         }
     }
 }
@@ -77,6 +98,91 @@ struct Assembly<R: Real> {
     front: Front<R>,
     separator: Vec<Block>,
     offsets: HashMap<BlockId, usize>,
+}
+
+/// Heap-indexed reduction of the column norms removed by earlier fronts.
+/// Recompute path totals on deletion so a dominant term cannot erase small ones.
+struct Projections<R> {
+    // Each slot stores the subtree totals followed by this front's own norms.
+    norms: Vec<ColumnNorm<R>>,
+    vacant: Vec<usize>,
+}
+
+impl<R: Real> Default for Projections<R> {
+    fn default() -> Self {
+        Self {
+            norms: Vec::new(),
+            vacant: Vec::new(),
+        }
+    }
+}
+
+impl<R: Real> Projections<R> {
+    fn clear(&mut self) {
+        self.norms.clear();
+        self.vacant.clear();
+    }
+
+    fn total(&self, width: usize) -> &[ColumnNorm<R>] {
+        self.norms.get(..width).unwrap_or_default()
+    }
+
+    fn insert(&mut self, width: usize, norm: impl Fn(usize) -> ColumnNorm<R>) -> usize {
+        if width == 0 {
+            return 0;
+        }
+        let stride = 2 * width;
+        let slot = self.vacant.pop().unwrap_or_else(|| {
+            let slot = self.norms.len() / stride;
+            self.norms
+                .resize(self.norms.len() + stride, ColumnNorm::default());
+            slot
+        });
+        for col in 0..width {
+            self.norms[slot * stride + width + col] = norm(col);
+        }
+        self.update(slot, width);
+        slot
+    }
+
+    fn remove(&mut self, slot: usize, width: usize) {
+        if width == 0 {
+            return;
+        }
+        let stride = 2 * width;
+        let start = slot * stride;
+        if start + stride == self.norms.len() {
+            self.norms.truncate(start);
+            if slot != 0 {
+                self.update((slot - 1) / 2, width);
+            }
+            return;
+        }
+
+        self.norms[start + width..start + stride].fill(ColumnNorm::default());
+        self.vacant.push(slot);
+        self.update(slot, width);
+    }
+
+    fn update(&mut self, mut slot: usize, width: usize) {
+        let stride = 2 * width;
+        loop {
+            let start = slot * stride;
+            for col in 0..width {
+                let mut norm = self.norms[start + width + col];
+                for child in [2 * slot + 1, 2 * slot + 2] {
+                    if let Some(&subtotal) = self.norms.get(child * stride + col) {
+                        norm = norm.combine(subtotal);
+                    }
+                }
+                self.norms[start + col] = norm;
+            }
+            if slot == 0 {
+                break;
+            }
+            slot = (slot - 1) / 2;
+        }
+    }
 }
 
 type Input<'a, R> = (&'a [Block], MatRef<'a, R>);
@@ -136,6 +242,8 @@ impl<R: Real> Tree<R> {
         self.nodes.retain(|id, node| {
             node.parent = None;
             node.children.clear();
+            node.projection_slots.clear();
+            node.projections.clear();
             index.block(*id).is_some()
         });
         let mut work = RepairWork::default();
@@ -229,12 +337,32 @@ impl<R: Real> Tree<R> {
         });
         let work = &mut self.assembly;
         work.assemble(index, id, owned.chain(messages), tolerance)?;
+        let track_projections = tolerance != Some(R::zero());
+        if track_projections && let Some(node) = node {
+            let eliminated = node.projections.total(block.width);
+            let tolerance = work.qr.rank_tolerance(block.width, tolerance);
+            work.front.check_original_rank(eliminated, tolerance)?;
+        }
+
         let parent = work.separator.first().map(|block| block.id);
-        let node = self
+        let mut node = self
             .nodes
-            .entry(id)
-            .or_insert_with(|| self.spare_nodes.pop().unwrap_or_default());
+            .remove(&id)
+            .unwrap_or_else(|| self.spare_nodes.pop().unwrap_or_default());
         let (old_parent, old_position) = (node.parent, node.child_position);
+        if track_projections {
+            node.remove_projections(&mut self.nodes);
+            for col in &work.separator {
+                let separator = self
+                    .nodes
+                    .entry(col.id)
+                    .or_insert_with(|| self.spare_nodes.pop().unwrap_or_default());
+                let slot = separator.projections.insert(col.width, |j| {
+                    work.front.separator_projection(col.offset + j)
+                });
+                node.projection_slots.push(slot);
+            }
+        }
         std::mem::swap(&mut node.separator, &mut work.separator);
         std::mem::swap(&mut node.front, &mut work.front);
         node.delta.resize(block.width, R::zero());
@@ -263,10 +391,10 @@ impl<R: Real> Tree<R> {
                 siblings.push(id);
                 siblings.len() - 1
             });
-            let node = self.nodes.get_mut(&id).expect("recomputed node");
             node.parent = parent;
             node.child_position = position;
         }
+        self.nodes.insert(id, node);
         if let Some(changed) = &mut self.changed {
             changed.push(id);
         }

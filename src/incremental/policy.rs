@@ -11,7 +11,12 @@ use crate::{
 /// Numerical and relinearization controls for one incremental update.
 #[derive(Debug, Clone, Copy)]
 pub struct IncrementalOptions<R: Real = f64> {
-    /// Relative rank tolerance in `[0, 1)`. `None` uses the numerical default.
+    /// Relative rank tolerance in `[0, 1)`. Reject pivots at or below this
+    /// fraction of either the largest pivot in the front or the pivot's
+    /// column norm in the current linearized model before elimination.
+    /// Zero rejects only zero pivots.
+    /// `None` uses machine epsilon times the front's larger dimension
+    /// (row count or frontal column count).
     pub relative_rank_tolerance: Option<R>,
     /// Which moved linearization points to refresh.
     pub relinearization: Relinearization,

@@ -43,6 +43,11 @@ impl<R: Real> Tree<R> {
         }
 
         let mut node = self.nodes.remove(&id).expect("preflighted leaf");
+        // The replacement prior contains only the outgoing rows.
+        if self.tolerance != Some(R::zero()) {
+            node.remove_projections(&mut self.nodes);
+            node.projections.clear();
+        }
         node.parent = None;
         node.child_position = 0;
         node.delta.clear();

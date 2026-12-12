@@ -522,13 +522,17 @@ impl<R: Real> FrontalQr<R> {
         &self.permutation
     }
 
+    pub(crate) fn rank_tolerance(&self, width: usize, relative_tolerance: Option<R>) -> R {
+        relative_tolerance.unwrap_or_else(|| {
+            R::epsilon_impl() * R::from_f64_impl(self.matrix.nrows().max(width).max(1) as f64)
+        })
+    }
+
     /// Factor the leading columns, transform all trailing columns, and return the frontal rank.
     pub(crate) fn factor_frontal(&mut self, width: usize, relative_tolerance: Option<R>) -> usize {
         self.qr(0, 0, width);
         let height = self.matrix.nrows();
-        let tolerance = relative_tolerance.unwrap_or_else(|| {
-            R::epsilon_impl() * R::from_f64_impl(height.max(width).max(1) as f64)
-        });
+        let tolerance = self.rank_tolerance(width, relative_tolerance);
         let scale = if height > 0 && width > 0 {
             self.matrix[(0, 0)].abs()
         } else {

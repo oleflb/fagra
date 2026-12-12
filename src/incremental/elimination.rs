@@ -1,9 +1,52 @@
-use faer::MatRef;
+use faer::{ColRef, MatRef};
 
 use crate::{
     EvaluationError, Real, SolverError,
     marginalization::{FrontalQr, MatrixBuffer},
 };
+
+/// A column norm stored as a scale and a sum of squares in units of that scale.
+#[derive(Clone, Copy)]
+pub(super) struct ColumnNorm<R> {
+    scale: R,
+    sum_squares: R,
+}
+
+impl<R: Real> Default for ColumnNorm<R> {
+    fn default() -> Self {
+        Self {
+            scale: R::zero(),
+            sum_squares: R::zero(),
+        }
+    }
+}
+
+impl<R: Real> ColumnNorm<R> {
+    fn from_column(column: ColRef<'_, R>) -> Self {
+        (0..column.nrows()).fold(Self::default(), |norm, row| {
+            norm.combine(Self {
+                scale: column[row].abs(),
+                sum_squares: R::one(),
+            })
+        })
+    }
+
+    pub(super) fn combine(self, other: Self) -> Self {
+        let (large, small) = if self.scale >= other.scale {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        if small.scale == R::zero() {
+            return large;
+        }
+        let ratio = small.scale / large.scale;
+        Self {
+            scale: large.scale,
+            sum_squares: large.sum_squares + (ratio * ratio) * small.sum_squares,
+        }
+    }
+}
 
 pub(super) struct Front<R: Real> {
     /// Upper triangular frontal block in pivot order, then natural separator and residual.
@@ -30,6 +73,43 @@ impl<R: Real> Front<R> {
     /// Borrow the outgoing `[separator | residual]` rows and their irreducible cost.
     pub(super) fn message(&self) -> (MatRef<'_, R>, R) {
         (self.message.as_ref(), self.constant)
+    }
+
+    /// Norm of a separator column's projection onto this front's eliminated rows.
+    pub(super) fn separator_projection(&self, column: usize) -> ColumnNorm<R> {
+        let width = self.conditional.nrows();
+        ColumnNorm::from_column(self.conditional.col(width + column))
+    }
+
+    /// Combine orthogonal components removed by earlier fronts with the current column.
+    pub(super) fn check_original_rank(
+        &self,
+        eliminated: &[ColumnNorm<R>],
+        tolerance: R,
+    ) -> Result<(), SolverError> {
+        if eliminated.is_empty() {
+            return Ok(());
+        }
+        for (col, &original) in self.permutation.iter().enumerate() {
+            let prior = eliminated[original];
+            if prior.scale == R::zero() {
+                continue;
+            }
+            let local = ColumnNorm::from_column(self.conditional.col(col).subrows(0, col + 1));
+            let original = prior.combine(local);
+            // Scale the smaller side up to avoid underflow; never form the unscaled norm.
+            let pivot = self.conditional[(col, col)].abs();
+            let norm = original.sum_squares.sqrt();
+            let weak = if original.scale >= R::one() {
+                pivot <= (tolerance * original.scale) * norm
+            } else {
+                pivot / original.scale <= tolerance * norm
+            };
+            if weak {
+                return Err(SolverError::LinearSolveFailed);
+            }
+        }
+        Ok(())
     }
 
     /// Factor an assembled `[frontal | separator | residual]` in place.
