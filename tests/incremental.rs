@@ -4,7 +4,8 @@ use faer_ext::nalgebra::{SMatrix, SVector};
 use fagra::{
     BlockId, DenseQr, EvaluationError, Factor, FactorBatch, FactorSelection, GaussNewton,
     IncrementalGaussNewton, IncrementalOptions, JacobianBlock, KeyError, LinearizationSink,
-    Problem, Real, SelectedSession, SolverError, StateKey, StateStore, TrackedProblem,
+    Problem, Real, Relinearization, SelectedSession, SolverError, StateKey, StateStore,
+    TrackedProblem, WorkBudget, WorkReport,
 };
 
 #[allow(dead_code)]
@@ -103,6 +104,16 @@ fn close(actual: f64, expected: f64) {
     assert!((actual - expected).abs() < 1e-10, "{actual} != {expected}");
 }
 
+fn budgeted(max_work: u64, max_deferral: usize) -> IncrementalOptions {
+    IncrementalOptions {
+        relinearization: Relinearization::Budgeted(WorkBudget {
+            max_work,
+            max_deferral,
+        }),
+        ..Default::default()
+    }
+}
+
 #[test]
 fn full_update_matches_dense_qr_after_mixed_edits() -> Result<(), SolverError> {
     let target = Rc::new(Cell::new(1.));
@@ -199,6 +210,109 @@ fn selected_full_update_recovers_omitted_nonlinear_step() -> Result<(), SolverEr
     session.set(x, Scalar(4.))?;
     assert!(!session.update_selected(&full, &requested)?.rebuilt);
     close(session.estimate(x)?.0, step(4.));
+    Ok(())
+}
+
+#[test]
+fn zero_budget_forces_an_unrequested_refresh_and_applies_factor_edits() -> Result<(), SolverError> {
+    let mut session = SelectedSession::new(graph(), IncrementalGaussNewton::new());
+    let x = session.add(Scalar(2.));
+    let other = session.add(Scalar(3.));
+    session.add_factor(Square(x))?;
+    let old = session.add_factor(prior(other, 3.))?;
+    let options = budgeted(0, 2);
+    session.update_selected(&options, &[x.block_id()])?;
+    close(session.estimate(x)?.0, 1.25);
+
+    let requested = [other.block_id()];
+    for _ in 0..2 {
+        let update = session.update_selected(&options, &requested)?;
+        assert_eq!(update.blocks_relinearized, 0);
+        assert_eq!(
+            update.refresh_work,
+            Some(WorkReport {
+                deferred: 1,
+                ..Default::default()
+            })
+        );
+    }
+
+    session.remove_factor(old)?;
+    session.add_factor(prior(other, 7.))?;
+    let update = session.update_selected(&options, &requested)?;
+    assert!(!update.rebuilt);
+    assert_eq!(update.prior_blocks_solved, 1);
+    assert_eq!(update.blocks_solved, 1);
+    assert_eq!(update.blocks_relinearized, 1);
+    assert_eq!(
+        update.refresh_work,
+        Some(WorkReport {
+            estimated_work: 3,
+            factors_charged: 1,
+            fronts_charged: 1,
+            selected: 1,
+            forced: 1,
+            deferred: 0,
+            over_budget: true,
+        })
+    );
+    close(session.estimate(other)?.0, 7.);
+    assert!(matches!(session.estimate(x), Err(KeyError::Stale)));
+    session.materialize_all()?;
+    close(session.estimate(x)?.0, 1.025);
+    Ok(())
+}
+
+#[test]
+fn budget_charges_shared_factors_and_ancestor_fronts_once() -> Result<(), SolverError> {
+    let mut graph = graph();
+    let x = graph.add(Scalar(0.));
+    let y = graph.add(Scalar(0.));
+    graph.add_factor(difference(x, y, 2.))?;
+    graph.add_factor(prior(y, 3.))?;
+    let mut solver = IncrementalGaussNewton::new();
+    // The row strides are 3 and 2, and the front widths are 2 and 1.
+    let options = budgeted(3 + 2 + 2_u64.pow(3) + 1, 1);
+    solver.update(&mut graph, &options)?;
+    let update = solver.update(&mut graph, &options)?;
+    assert_eq!(update.blocks_relinearized, 2);
+    assert_eq!(
+        update.refresh_work,
+        Some(WorkReport {
+            estimated_work: 14,
+            factors_charged: 2,
+            fronts_charged: 2,
+            selected: 2,
+            ..Default::default()
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn budget_breaks_ties_by_index_and_ignores_a_retired_deferral() -> Result<(), SolverError> {
+    let mut session = SelectedSession::new(graph(), IncrementalGaussNewton::new());
+    let older = session.add(Scalar(2.));
+    let newer = session.add(Scalar(2.));
+    let untouched = session.add(Scalar(0.));
+    session.add_factor(Square(older))?;
+    session.add_factor(Square(newer))?;
+    session.add_factor(prior(untouched, 0.))?;
+    let options = budgeted(3, 1);
+    let requested = [newer.block_id(), older.block_id()];
+    session.update_selected(&options, &requested)?;
+    let update = session.update_selected(&options, &requested)?;
+    assert_eq!(update.refresh_work.map(|work| work.deferred), Some(1));
+    close(session.estimate(older)?.0, 1.025);
+    close(session.estimate(newer)?.0, 1.25);
+
+    session.retire_leaf(newer.block_id())?;
+    let update = session.update_selected(&options, &[older.block_id()])?;
+    assert!(!update.rebuilt);
+    assert_eq!(update.historical_unchecked, 1);
+    assert_eq!(update.prior_blocks_solved, 0);
+    assert_eq!(update.refresh_work.map(|work| work.forced), Some(0));
+    assert!(matches!(session.estimate(newer), Err(KeyError::Stale)));
     Ok(())
 }
 
