@@ -91,11 +91,10 @@ impl<'a, R: Real> Covariance<'a, R> {
     }
 }
 
-pub(crate) fn prepare_blocks<S: StateSchema>(
+pub(crate) fn block_width<S: StateSchema>(
     states: &mut S,
-    selected: &[BlockId],
-    metadata: &mut Vec<CovarianceBlock>,
-) -> Result<(), SolverError> {
+    id: BlockId,
+) -> Result<usize, crate::KeyError> {
     use faer_ext::nalgebra::DimName;
     struct Resolve {
         id: BlockId,
@@ -113,15 +112,23 @@ pub(crate) fn prepare_blocks<S: StateSchema>(
             Ok(())
         }
     }
+    let mut resolve = Resolve {
+        id,
+        dimension: Err(crate::KeyError::ForeignSolver),
+    };
+    let Ok(()) = states.visit(&mut resolve);
+    resolve.dimension
+}
+
+pub(crate) fn prepare_blocks<S: StateSchema>(
+    states: &mut S,
+    selected: &[BlockId],
+    metadata: &mut Vec<CovarianceBlock>,
+) -> Result<(), SolverError> {
     metadata.clear();
     let mut offset = 0;
     for &id in selected {
-        let mut resolve = Resolve {
-            id,
-            dimension: Err(crate::KeyError::ForeignSolver),
-        };
-        let Ok(()) = states.visit(&mut resolve);
-        let dimension = resolve.dimension?;
+        let dimension = block_width(states, id)?;
         metadata.push(CovarianceBlock {
             id,
             offset,

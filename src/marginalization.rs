@@ -278,9 +278,9 @@ impl<R: Real> Priors<R> {
 }
 
 #[derive(Default)]
-struct Rows<R> {
-    dimension: usize,
-    values: Vec<R>, // Row-major [J | residual], packed once into the QR workspace.
+pub(crate) struct Rows<R> {
+    pub(crate) dimension: usize,
+    pub(crate) values: Vec<R>, // Row-major [J | residual], packed once into the QR workspace.
 }
 
 impl<R: Real> LeastSquaresBackend for Rows<R> {

@@ -589,6 +589,14 @@ impl<B, P> BatchPool<B, P> {
         B: FactorBatch<S, Factor = P>,
         B::Scalar: Real,
     {
+        let (model, selection) = self.singleton(key)?;
+        checked_cost(model.cost(states, selection))
+    }
+
+    pub(crate) fn singleton(
+        &self,
+        key: FactorKey<P>,
+    ) -> Result<(&B, FactorSelection<'_, P>), KeyError> {
         let location = self.locations.get(key.raw)?;
         let batch = self.batches.at_slot(location.batch_slot);
         let index = location.dense_index as usize;
@@ -597,7 +605,7 @@ impl<B, P> BatchPool<B, P> {
             &batch.keys[index..index + 1],
             &batch.values[index..index + 1],
         );
-        checked_cost(batch.model.cost(states, selection))
+        Ok((&batch.model, selection))
     }
 
     /// Remove one payload, rejecting invalid keys and preserving sibling handles.
