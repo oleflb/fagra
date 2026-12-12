@@ -51,6 +51,7 @@ type Position = Point<1>;
 type Alignment = Point<2>;
 type Frame = StateKey<Position>;
 
+#[derive(Clone)]
 struct Reading {
     previous: Option<Frame>,
     current: Frame,
@@ -131,6 +132,36 @@ fn check_covariance(
     assert_eq!(cross.shape(), (2, 1));
     near(cross[(0, 0)] - expected[(0, 2)], "typed cross covariance");
     near((view.matrix() - expected).norm_max(), "joint covariance");
+    Ok(())
+}
+
+#[test]
+fn tracked_checkpoint_preserves_mixed_schema_leaf_order() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut graph = TrackedProblem::new(Graph::new());
+    // Insert the alignment first, although its family is declared after positions.
+    let alignment = graph.add(Alignment::identity());
+    let position = graph.add(Position::identity());
+    graph.add_factor(Reading {
+        previous: None,
+        current: position,
+        alignment,
+        sample: 0,
+    })?;
+    let mut solver = IncrementalGaussNewton::new();
+    let options = IncrementalOptions::default();
+    solver.update(&mut graph, &options)?;
+    let checkpoint = graph.checkpoint();
+    graph.restore(checkpoint)?;
+    assert!(solver.update(&mut graph, &options)?.rebuilt);
+    assert_eq!(
+        solver
+            .retire_leaf(&mut graph, alignment.block_id())?
+            .removed_states,
+        1
+    );
+    assert!(matches!(graph.get(alignment), Err(KeyError::Stale)));
+    assert!(graph.get(position).is_ok());
     Ok(())
 }
 

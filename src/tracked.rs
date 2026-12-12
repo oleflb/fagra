@@ -52,7 +52,7 @@ pub struct TrackedProblem<S: StateSchema, F> {
     insertion_order: InsertionOrder,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct InsertionOrder {
     sequences: HashMap<BlockId, u64>,
     next: u64,
@@ -60,7 +60,7 @@ pub(crate) struct InsertionOrder {
 
 impl InsertionOrder {
     /// Return the relative sequence of a live block, or `None` for a nonmember.
-    /// Full graph restore can reassign sequences.
+    /// Restoring an ordinary graph checkpoint can reassign sequences.
     pub(crate) fn sequence(&self, block: BlockId) -> Option<u64> {
         self.sequences.get(&block).copied()
     }
@@ -108,29 +108,39 @@ impl<S: StateSchema, F: FactorSchema<S, Scalar = S::Scalar>> TrackedProblem<S, F
         }
     }
 
-    /// Capture the complete graph without changing its journal.
+    /// Capture the complete graph and tracked insertion order without changing its journal.
     pub fn checkpoint(&mut self) -> crate::GraphCheckpoint<S, F>
     where
         S: crate::SnapshotSchema,
         F: crate::SnapshotSchema,
     {
-        self.problem.checkpoint()
+        let mut checkpoint = self.problem.checkpoint();
+        checkpoint.insertion_order = Some(Box::new(self.insertion_order.clone()));
+        checkpoint
     }
 
     /// Restore a full graph checkpoint, recording a rebuild only on success.
     ///
-    /// Rebases insertion order to schema declaration and restored dense pool order.
+    /// Restores captured tracked insertion order. Ordinary graph checkpoints instead
+    /// rebase order to schema declaration and restored dense pool order.
+    /// Graph checkpoints do not restore solver settings; reapply ordering groups for
+    /// any previously retired keys that this restore brings back.
     pub fn restore(
         &mut self,
-        checkpoint: crate::GraphCheckpoint<S, F>,
+        mut checkpoint: crate::GraphCheckpoint<S, F>,
     ) -> Result<(), crate::GraphCheckpointError>
     where
         S: crate::SnapshotSchema,
         F: crate::SnapshotSchema,
     {
+        let insertion_order = checkpoint.insertion_order.take();
         self.problem.restore(checkpoint)?;
-        let (states, _, _) = self.problem.incremental_parts();
-        self.insertion_order.rebase(states);
+        if let Some(insertion_order) = insertion_order {
+            self.insertion_order = *insertion_order;
+        } else {
+            self.insertion_order
+                .rebase(self.problem.incremental_parts().0);
+        }
         self.invalidate_all();
         Ok(())
     }
@@ -601,7 +611,7 @@ mod tests {
     }
 
     #[test]
-    fn insertion_order_survives_rebuild_and_rebases_on_full_restore()
+    fn insertion_order_survives_rebuild_and_tracked_restore()
     -> Result<(), Box<dyn std::error::Error>> {
         type Scalar = Vector<1>;
         type Pair = Vector<2>;
@@ -611,6 +621,7 @@ mod tests {
         let mut problem = Problem::<States, Factors>::new();
         let pair = problem.add(Pair::identity()).block_id();
         let first = problem.add(Scalar::identity()).block_id();
+        let ordinary_checkpoint = problem.checkpoint();
         let mut tracked = TrackedProblem::new(problem);
         assert_eq!(tracked.insertion_order.sequence(first), Some(0));
         assert_eq!(tracked.insertion_order.sequence(pair), Some(1));
@@ -636,13 +647,21 @@ mod tests {
         tracked.marginalize(&[survivor])?;
         tracked.restore(checkpoint)?;
         assert_eq!(
-            [first, moved, survivor, replacement, pair]
+            [first, pair, removed, survivor, moved, replacement]
                 .map(|block| tracked.insertion_order.sequence(block)),
-            [Some(0), Some(1), Some(2), Some(3), Some(4)]
+            [Some(0), Some(1), None, Some(3), Some(4), Some(5)]
         );
         assert_eq!(tracked.insertion_order.sequence(discarded), None);
         let newest = tracked.add(Scalar::identity()).block_id();
-        assert_eq!(tracked.insertion_order.sequence(newest), Some(5));
+        assert_eq!(tracked.insertion_order.sequence(newest), Some(6));
+
+        tracked.restore(ordinary_checkpoint)?;
+        assert_eq!(
+            [first, pair, survivor, newest].map(|block| tracked.insertion_order.sequence(block)),
+            [Some(0), Some(1), None, None]
+        );
+        let newest = tracked.add(Pair::identity()).block_id();
+        assert_eq!(tracked.insertion_order.sequence(newest), Some(2));
         Ok(())
     }
 

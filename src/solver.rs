@@ -76,6 +76,7 @@ where
             states,
             factors,
             priors,
+            insertion_order: None,
         }
     }
 

@@ -5,6 +5,7 @@ use std::sync::{Arc, Weak};
 use crate::{
     marginalization::PriorCheckpoint,
     states::{CheckpointIdentity, StatePools, StateSchema},
+    tracked::InsertionOrder,
 };
 
 /// An owned full-graph checkpoint, consumed by [`crate::Problem::restore`].
@@ -35,6 +36,7 @@ pub struct GraphCheckpoint<S: StateSchema + SnapshotSchema, F: SnapshotSchema> {
     pub(crate) states: <S as SnapshotSchema>::Snapshot,
     pub(crate) factors: F::Snapshot,
     pub(crate) priors: PriorCheckpoint<S::Scalar>,
+    pub(crate) insertion_order: Option<Box<InsertionOrder>>,
 }
 
 /// Why a full-graph rollback was rejected, before changing graph contents.
