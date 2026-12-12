@@ -372,40 +372,62 @@ impl<R> DerefMut for MatrixBuffer<R> {
     }
 }
 
-struct Elimination<R: Real> {
-    rows: Rows<R>,
-    matrix: MatrixBuffer<R>,
-    coefficients: MatrixBuffer<R>,
+/// Reusable workspace for pivoted QR of an assembled front.
+pub(crate) struct FrontalQr<R: Real> {
+    pub(crate) matrix: MatrixBuffer<R>,
     permutation: Vec<usize>,
+    coefficients: MatrixBuffer<R>,
     inverse: Vec<usize>,
     scratch: Option<MemBuffer>,
 }
 
-impl<R: Real> Default for Elimination<R> {
+impl<R: Real> Default for FrontalQr<R> {
     fn default() -> Self {
         Self {
-            rows: Rows {
-                dimension: 0,
-                values: Vec::new(),
-            },
             matrix: MatrixBuffer::default(),
-            coefficients: MatrixBuffer::default(),
             permutation: Vec::new(),
+            coefficients: MatrixBuffer::default(),
             inverse: Vec::new(),
             scratch: None,
         }
     }
 }
 
-fn finite<R: Real>(matrix: &Mat<R>) -> bool {
-    (0..matrix.ncols()).all(|col| (0..matrix.nrows()).all(|row| matrix[(row, col)].is_finite()))
-}
+impl<R: Real> FrontalQr<R> {
+    /// Maps pivoted columns to their original indices within the factored block.
+    /// Empty when the block has no rows or columns.
+    pub(crate) fn permutation(&self) -> &[usize] {
+        &self.permutation
+    }
 
-impl<R: Real> Elimination<R> {
+    /// Factor the leading columns, transform all trailing columns, and return the frontal rank.
+    pub(crate) fn factor_frontal(&mut self, width: usize, relative_tolerance: Option<R>) -> usize {
+        self.qr(0, 0, width);
+        let height = self.matrix.nrows();
+        let tolerance = relative_tolerance.unwrap_or_else(|| {
+            R::epsilon_impl() * R::from_f64_impl(height.max(width).max(1) as f64)
+        });
+        let scale = if height > 0 && width > 0 {
+            self.matrix[(0, 0)].abs()
+        } else {
+            R::zero()
+        };
+        (0..height.min(width))
+            .take_while(|&i| self.matrix[(i, i)].abs() > scale * tolerance)
+            .count()
+    }
+
+    /// Factor the separator below `rank` and transform its trailing columns.
+    /// This replaces the frontal permutation.
+    pub(crate) fn compress_separator(&mut self, rank: usize, frontal: usize, separator: usize) {
+        self.qr(rank, frontal, separator);
+    }
+
     /// Factor only the specified columns, transforming all columns to their right.
     fn qr(&mut self, row: usize, column: usize, width: usize) {
         let height = self.matrix.nrows() - row;
         if height == 0 || width == 0 {
+            self.permutation.clear();
             return;
         }
         self.permutation.resize(width, 0);
@@ -454,7 +476,30 @@ impl<R: Real> Elimination<R> {
             stack,
         );
     }
+}
 
+fn finite<R: Real>(matrix: &Mat<R>) -> bool {
+    (0..matrix.ncols()).all(|col| (0..matrix.nrows()).all(|row| matrix[(row, col)].is_finite()))
+}
+
+struct Elimination<R: Real> {
+    rows: Rows<R>,
+    qr: FrontalQr<R>,
+}
+
+impl<R: Real> Default for Elimination<R> {
+    fn default() -> Self {
+        Self {
+            rows: Rows {
+                dimension: 0,
+                values: Vec::new(),
+            },
+            qr: FrontalQr::default(),
+        }
+    }
+}
+
+impl<R: Real> Elimination<R> {
     fn reduce(
         &mut self,
         removed: usize,
@@ -463,26 +508,17 @@ impl<R: Real> Elimination<R> {
     ) -> Result<(R, usize), SolverError> {
         let n = self.rows.dimension;
         let m = self.rows.values.len() / (n + 1);
-        self.matrix.resize(m, n + 1);
+        let qr = &mut self.qr;
+        qr.matrix.resize(m, n + 1);
         for col in 0..=n {
             for row in 0..m {
-                self.matrix[(row, col)] = self.rows.values[row * (n + 1) + col];
+                qr.matrix[(row, col)] = self.rows.values[row * (n + 1) + col];
             }
         }
-        self.qr(0, 0, removed);
-        let tolerance = options
-            .relative_rank_tolerance
-            .unwrap_or_else(|| R::epsilon_impl() * R::from_f64_impl(m.max(removed).max(1) as f64));
-        let scale = if m > 0 && removed > 0 {
-            self.matrix[(0, 0)].abs()
-        } else {
-            R::zero()
-        };
-        let rank = (0..m.min(removed))
-            .take_while(|&i| self.matrix[(i, i)].abs() > scale * tolerance)
-            .count();
+        let rank = qr.factor_frontal(removed, options.relative_rank_tolerance);
         let separator = n - removed;
-        self.qr(rank, removed, separator);
+        qr.compress_separator(rank, removed, separator);
+        let permutation = qr.permutation();
         let rows = (m - rank).min(separator);
         prior.a.resize(rows, separator);
         prior.a.as_mut().fill(R::zero());
@@ -492,20 +528,20 @@ impl<R: Real> Elimination<R> {
         let a = &mut prior.a;
         let b = &mut prior.b;
         for row in 0..rows {
-            b[row] = self.matrix[(rank + row, n)];
+            b[row] = qr.matrix[(rank + row, n)];
             for col in row..separator {
                 // Restore retained column order; entries below R contain reflectors.
-                a[(row, self.permutation[col])] = self.matrix[(rank + row, removed + col)];
+                a[(row, permutation[col])] = qr.matrix[(rank + row, removed + col)];
             }
         }
         let constant = (rank + rows..m).fold(R::zero(), |sum, row| {
-            let r = self.matrix[(row, n)];
+            let r = qr.matrix[(row, n)];
             sum + (R::from_f64_impl(0.5) * r) * r
         });
         if !finite(a)
             || b.iter().any(|v| !v.is_finite())
             || !constant.is_finite()
-            || (0..m.min(removed)).any(|i| !self.matrix[(i, i)].is_finite())
+            || (0..m.min(removed)).any(|i| !qr.matrix[(i, i)].is_finite())
         {
             return Err(EvaluationError::InvalidEvaluation.into());
         }
