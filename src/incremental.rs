@@ -1,3 +1,4 @@
+mod cache;
 mod elimination;
 mod index;
 mod linearization;
