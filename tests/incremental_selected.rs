@@ -51,15 +51,18 @@ type Position = Point<1>;
 type Alignment = Point<2>;
 type Frame = StateKey<Position>;
 
+type Reading = SensorReading<false>;
+type Outlier = SensorReading<true>;
+
 #[derive(Clone)]
-struct Reading {
+struct SensorReading<const ROBUST: bool> {
     previous: Option<Frame>,
     current: Frame,
     alignment: StateKey<Alignment>,
     sample: usize,
 }
 
-impl Reading {
+impl<const ROBUST: bool> SensorReading<ROBUST> {
     fn residual(&self, states: &States) -> Result<SVector<f64, 3>, KeyError> {
         let current = states.get(self.current)?.0[0];
         let predicted = match self.previous {
@@ -76,7 +79,7 @@ impl Reading {
     }
 }
 
-impl Factor<States> for Reading {
+impl<const ROBUST: bool> Factor<States> for SensorReading<ROBUST> {
     type Scalar = f64;
 
     fn visit_variables(&self, mut visit: impl FnMut(BlockId)) {
@@ -87,7 +90,12 @@ impl Factor<States> for Reading {
         }
     }
     fn cost(&self, states: &States) -> Result<f64, EvaluationError> {
-        Ok(0.5 * self.residual(states)?.norm_squared())
+        let squared = self.residual(states)?.norm_squared();
+        Ok(if ROBUST && squared > 1.0 {
+            squared.sqrt() - 0.5
+        } else {
+            0.5 * squared
+        })
     }
     fn linearize<L: LinearizationSink<Scalar = f64>>(
         &self,
@@ -95,12 +103,18 @@ impl Factor<States> for Reading {
         sink: &mut L,
     ) -> Result<(), EvaluationError> {
         let residual = self.residual(states)?;
-        let position_jacobian = SVector::<_, 3>::new(1.0, 1.0, -2.0);
-        let alignment_jacobian = SMatrix::<_, 3, 2>::new(0.0, 0.0, 1.0, 0.0, 0.0, 1.0);
+        let scale = if ROBUST {
+            residual.norm().max(1.0).sqrt().recip()
+        } else {
+            1.0
+        };
+        let residual = residual * scale;
+        let position_jacobian = SVector::<_, 3>::new(1.0, 1.0, -2.0) * scale;
+        let alignment_jacobian = SMatrix::<_, 3, 2>::new(0.0, 0.0, 1.0, 0.0, 0.0, 1.0) * scale;
         let current = JacobianBlock::new(self.current, &position_jacobian);
         let alignment = JacobianBlock::new(self.alignment, &alignment_jacobian);
         if let Some(previous) = self.previous {
-            let previous_jacobian = SVector::<_, 3>::new(-1.0, 0.0, 0.0);
+            let previous_jacobian = SVector::<_, 3>::new(-scale, 0.0, 0.0);
             let previous = JacobianBlock::new(previous, &previous_jacobian);
             sink.residual(&residual, &[current, alignment, previous])
         } else {
@@ -110,7 +124,7 @@ impl Factor<States> for Reading {
 }
 
 fagra::states! { States { positions: Position, alignments: Alignment } }
-fagra::factors! { Factors { readings: Reading } }
+fagra::factors! { Factors { readings: Reading, outliers: Outlier } }
 
 type Graph = Problem<States, Factors>;
 type Session = SelectedSession<States, Factors>;
@@ -276,6 +290,68 @@ fn selected_window_preserves_full_history_through_retirement() -> Result<(), Sol
         full_last.block_id(),
     ])?;
     near((actual - expected).norm_max(), "reconstructed covariance");
+    Ok(())
+}
+
+#[test]
+fn selected_retirement_freezes_the_reweighted_outlier() -> Result<(), SolverError> {
+    let setup = || -> Result<_, SolverError> {
+        let mut graph = Graph::new();
+        let oldest = graph.add(Position::identity());
+        let current = graph.add(Position::identity());
+        let alignment = graph.add(Alignment::identity());
+        graph.add_factor(Outlier {
+            previous: None,
+            current: oldest,
+            alignment,
+            sample: 6,
+        })?;
+        graph.add_factor(Reading {
+            previous: Some(oldest),
+            current,
+            alignment,
+            sample: 1,
+        })?;
+        Ok((graph, oldest, current, alignment))
+    };
+    let (graph, oldest, current, alignment) = setup()?;
+    let (mut dense, dense_oldest, dense_current, dense_alignment) = setup()?;
+    let mut session = Session::new(TrackedProblem::new(graph), IncrementalGaussNewton::new());
+    let options = IncrementalOptions::default();
+    let survivors = [alignment.block_id(), current.block_id()];
+    session.update_selected(&options, &[oldest.block_id(), survivors[0], survivors[1]])?;
+    let initial_variance = session.joint_covariance_view(&survivors)?.matrix()[(0, 0)];
+
+    // The second update and dense marginalization must freeze at the same points.
+    dense.set(dense_oldest, session.estimate(oldest)?.clone())?;
+    dense.set(dense_current, session.estimate(current)?.clone())?;
+    dense.set(dense_alignment, session.estimate(alignment)?.clone())?;
+    dense.marginalize(&[dense_oldest.block_id()])?;
+    let expected =
+        dense.joint_covariance(&[dense_alignment.block_id(), dense_current.block_id()])?;
+    session.update_selected(&options, &survivors)?;
+    let updated_variance = session.joint_covariance_view(&survivors)?.matrix()[(0, 0)];
+    assert!(
+        initial_variance - updated_variance > 1.0,
+        "expected reweighting to lower variance: {initial_variance} -> {updated_variance}"
+    );
+    assert_eq!(session.retire_leaf(oldest.block_id())?.absorbed_factors, 2);
+
+    session.set(
+        alignment,
+        Alignment::exp(&Tangent::<Alignment>::repeat(10.0)),
+    )?;
+    session.update_selected(&options, &survivors)?;
+    check_covariance(&mut session, alignment, current, expected)?;
+    GaussNewton::new(DenseQr::default()).solve_batch(&mut dense, &Default::default())?;
+    near(
+        (session.estimate(alignment)?.0 - dense.get(dense_alignment)?.0).norm(),
+        "alignment with frozen outlier",
+    );
+    near(
+        (session.estimate(current)?.0 - dense.get(dense_current)?.0).norm(),
+        "position with frozen outlier",
+    );
     Ok(())
 }
 
