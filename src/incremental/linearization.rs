@@ -11,6 +11,8 @@ use crate::{
     storage::{BatchPool, FactorPool},
 };
 
+const ROW_SPARE_LOOKBACK: usize = 32;
+
 pub(super) struct GaussianFactor<R> {
     pub(super) columns: Vec<Block>,
     pub(super) rows: Vec<R>, // Row-major [J | r].
@@ -27,12 +29,33 @@ impl<R> Default for GaussianFactor<R> {
     }
 }
 
+impl<R> GaussianFactor<R> {
+    pub(super) fn has_storage(&self) -> bool {
+        self.rows.capacity() != 0 || self.columns.capacity() != 0
+    }
+
+    pub(super) fn take_spare(spares: &mut Vec<Self>, entries: usize) -> Self {
+        let best = spares
+            .iter()
+            .enumerate()
+            .rev()
+            .take(ROW_SPARE_LOOKBACK)
+            .min_by_key(|(_, spare)| {
+                let capacity = spare.rows.capacity();
+                (capacity < entries, capacity.abs_diff(entries))
+            })
+            .map(|(index, _)| index);
+        best.map_or_else(Self::default, |index| spares.swap_remove(index))
+    }
+}
+
 pub(super) struct GaussianScratch<R> {
     layout: Layout,
     rows: Rows<R>,
     dependencies: Vec<BlockId>,
     marks: Vec<usize>,
     offsets: Vec<usize>,
+    batch: batch::BatchScratch,
 }
 
 impl<R> Default for GaussianScratch<R> {
@@ -46,6 +69,7 @@ impl<R> Default for GaussianScratch<R> {
             dependencies: Vec::new(),
             marks: Vec::new(),
             offsets: Vec::new(),
+            batch: batch::BatchScratch::default(),
         }
     }
 }

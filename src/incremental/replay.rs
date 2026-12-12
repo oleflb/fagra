@@ -2,8 +2,13 @@ use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use super::cache::Cache;
 use crate::{
-    BlockId, EvaluationError, FactorId, KeyError, ProblemChange, Real, SolverError,
-    covariance::block_width, factors::FactorSchema, marginalization::Priors, states::StateSchema,
+    BlockId, EvaluationError, Factor, FactorBatch, FactorId, KeyError, ProblemChange, Real,
+    SolverError,
+    covariance::block_width,
+    factors::{FactorSchema, FactorVisitor},
+    marginalization::Priors,
+    states::StateSchema,
+    storage::{BatchPool, FactorPool, KeyedBatchScratch},
     tracked::InsertionOrder,
 };
 
@@ -33,14 +38,22 @@ enum Edit {
     Cancel,
 }
 
+struct PendingEdit {
+    id: FactorId,
+    edit: Edit,
+    batch_slot: Option<usize>,
+}
+
 #[derive(Default)]
 pub(super) struct Replay {
     edit_slots: HashMap<FactorId, usize>,
-    edits: Vec<(FactorId, Edit)>,
+    edits: Vec<PendingEdit>,
     changed_points: Vec<BlockId>,
     blocks_seen: HashSet<BlockId>,
     dirty_priors: HashSet<FactorId>,
     dirty: Vec<BlockId>,
+    batch_ids: Vec<FactorId>,
+    batch_selection: KeyedBatchScratch,
 }
 
 impl Replay {
@@ -72,8 +85,11 @@ impl Replay {
         }
         let result =
             collected.and_then(|()| self.update_rows(cache, states, factors, priors, &mut work));
+        if result.is_err() {
+            cache.recycle_batch_rows();
+        }
         // Clear only the entries touched this frame, even after a larger update.
-        for (id, _) in self.edits.drain(..) {
+        for PendingEdit { id, .. } in self.edits.drain(..) {
             self.edit_slots.remove(&id);
             if !self.dirty_priors.is_empty() {
                 self.dirty_priors.remove(&id);
@@ -138,10 +154,14 @@ impl Replay {
         match self.edit_slots.entry(id) {
             Entry::Vacant(slot) => {
                 slot.insert(self.edits.len());
-                self.edits.push((id, edit));
+                self.edits.push(PendingEdit {
+                    id,
+                    edit,
+                    batch_slot: None,
+                });
             }
             Entry::Occupied(slot) if edit == Edit::Remove => {
-                let pending = &mut self.edits[*slot.get()].1;
+                let pending = &mut self.edits[*slot.get()].edit;
                 *pending = match *pending {
                     Edit::Add | Edit::Cancel => Edit::Cancel,
                     _ => Edit::Remove,
@@ -159,12 +179,22 @@ impl Replay {
         priors: &mut Priors<R>,
         work: &mut ReplayWork<'_>,
     ) -> Result<(), SolverError> {
-        for &(id, edit) in &self.edits {
+        self.collect_batches(cache, states, factors)?;
+        for pending in &self.edits {
+            let id = pending.id;
+            let edit = pending.edit;
             if edit == Edit::Cancel {
                 continue;
             }
+            let batch_rows = pending
+                .batch_slot
+                .map(|slot| std::mem::take(&mut cache.batch_rows[slot].1));
             if edit == Edit::Add {
-                self.dirty.extend(cache.insert_factor(states, factors, id)?);
+                let owner = match batch_rows {
+                    Some(rows) => cache.register(id, rows)?,
+                    None => cache.insert_factor(states, factors, id)?,
+                };
+                self.dirty.extend(owner);
                 work.factors_linearized += 1;
                 work.dependencies_visited += cache.rows[&id].columns.len();
                 continue;
@@ -182,7 +212,11 @@ impl Replay {
                 self.dirty_priors.insert(id);
             } else {
                 let rows = cache.rows.get_mut(&id).ok_or(KeyError::Unknown)?;
-                rows.collect(states, factors, id, &mut cache.scratch)?;
+                if let Some(new_rows) = batch_rows {
+                    *rows = new_rows;
+                } else {
+                    rows.collect(states, factors, id, &mut cache.scratch)?;
+                }
                 let dependencies = indexed.blocks();
                 if dependencies.len() != rows.columns.len() {
                     return Err(EvaluationError::InvalidEmission.into());
@@ -205,8 +239,35 @@ impl Replay {
                 work.dependencies_visited += rows.columns.len();
             }
         }
+        cache.batch_rows.clear();
         if !self.dirty_priors.is_empty() {
             self.refresh_priors(cache, states, priors, work)?;
+        }
+        Ok(())
+    }
+
+    fn collect_batches<R: Real, S: StateSchema<Scalar = R>, F: FactorSchema<S, Scalar = R>>(
+        &mut self,
+        cache: &mut Cache<R>,
+        states: &S,
+        factors: &mut F,
+    ) -> Result<(), SolverError> {
+        self.batch_ids.clear();
+        for &PendingEdit { id, edit, .. } in &self.edits {
+            if edit == Edit::Add || (edit == Edit::Refresh && !cache.prior_ids.contains(&id)) {
+                self.batch_ids.push(id);
+            }
+        }
+        if !self.batch_ids.is_empty() {
+            factors.visit(&mut CollectBatches {
+                states,
+                cache,
+                ids: &self.batch_ids,
+                selection: &mut self.batch_selection,
+            })?;
+        }
+        for (slot, (id, _)) in cache.batch_rows.iter().enumerate() {
+            self.edits[self.edit_slots[id]].batch_slot = Some(slot);
         }
         Ok(())
     }
@@ -252,5 +313,45 @@ impl Replay {
             return Err(KeyError::Unknown.into());
         }
         Ok(())
+    }
+}
+
+struct CollectBatches<'a, S: StateSchema> {
+    states: &'a S,
+    cache: &'a mut Cache<S::Scalar>,
+    ids: &'a [FactorId],
+    selection: &'a mut KeyedBatchScratch,
+}
+
+impl<R: Real, S: StateSchema<Scalar = R>> FactorVisitor<S, R> for CollectBatches<'_, S> {
+    type Error = SolverError;
+
+    fn standalone<T: Factor<S, Scalar = R>>(
+        &mut self,
+        _: &mut FactorPool<T>,
+    ) -> Result<(), SolverError> {
+        Ok(())
+    }
+
+    fn batch<B: FactorBatch<S, Scalar = R>>(
+        &mut self,
+        pool: &mut BatchPool<B, B::Factor>,
+    ) -> Result<(), SolverError> {
+        pool.with_selected_keys(self.ids, self.selection, |model, selection| {
+            // A failed replay invalidates the cache, so old rows can be reused now.
+            for (id, _) in selection.clone() {
+                if let Some(rows) = self.cache.rows.get_mut(&id) {
+                    self.cache.spare_rows.push(std::mem::take(rows));
+                }
+            }
+            self.cache.scratch.collect_batch(
+                self.states,
+                model,
+                selection,
+                &self.cache.index,
+                &mut self.cache.batch_rows,
+                &mut self.cache.spare_rows,
+            )
+        })
     }
 }

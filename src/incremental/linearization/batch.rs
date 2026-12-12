@@ -8,6 +8,12 @@ use crate::{
     LinearizationSink, Real, SolverError, incremental::index::GraphIndex, states::StateSchema,
 };
 
+#[derive(Default)]
+pub(super) struct BatchScratch {
+    pending: HashMap<FactorId, Range<usize>>,
+    dependencies: Vec<BlockId>,
+}
+
 impl<R: Real> GaussianScratch<R> {
     /// Append local Gaussian rows after validating the entire batch.
     pub(in crate::incremental) fn collect_batch<
@@ -26,27 +32,34 @@ impl<R: Real> GaussianScratch<R> {
             return Ok(());
         }
         // The model may hold a mutable interior borrow while emitting rows.
-        let mut pending = HashMap::with_capacity(selection.len());
-        let mut dependencies = Vec::new();
+        let mut batch = std::mem::take(&mut self.batch);
+        debug_assert!(batch.pending.is_empty());
+        batch.dependencies.clear();
         for (id, payload) in selection.clone() {
-            let start = dependencies.len();
-            model.visit_variables(payload, |id| dependencies.push(id));
-            pending.insert(id, start..dependencies.len());
+            let start = batch.dependencies.len();
+            model.visit_variables(payload, |id| batch.dependencies.push(id));
+            batch.pending.insert(id, start..batch.dependencies.len());
         }
         let start = output.len();
         let mut sink = BatchSink {
             scratch: self,
             index,
-            pending,
-            dependencies,
+            batch,
             output,
             spare,
             active: false,
             failed: false,
             emission: 0,
         };
-        let result = model.linearize(states, selection, &mut sink);
-        if result.is_ok() && !sink.failed && sink.pending.is_empty() {
+        let result = model.linearize(states, selection.clone(), &mut sink);
+        let complete = !sink.failed && sink.batch.pending.is_empty();
+        if !sink.batch.pending.is_empty() {
+            for (id, _) in selection {
+                sink.batch.pending.remove(&id);
+            }
+        }
+        self.batch = sink.batch;
+        if result.is_ok() && complete {
             return Ok(());
         }
         spare.extend(output.drain(start..).map(|(_, rows)| rows));
@@ -58,8 +71,7 @@ impl<R: Real> GaussianScratch<R> {
 struct BatchSink<'a, R> {
     scratch: &'a mut GaussianScratch<R>,
     index: &'a GraphIndex,
-    pending: HashMap<FactorId, Range<usize>>,
-    dependencies: Vec<BlockId>,
+    batch: BatchScratch,
     output: &'a mut Vec<(FactorId, GaussianFactor<R>)>,
     spare: &'a mut Vec<GaussianFactor<R>>,
     active: bool,
@@ -80,12 +92,13 @@ impl<R: Real> LinearizationSink for BatchSink<'_, R> {
                 return Err(EvaluationError::InvalidEmission);
             }
             let range = self
+                .batch
                 .pending
                 .remove(&id)
                 .ok_or(EvaluationError::InvalidEmission)?;
             self.scratch.prepare(
                 id,
-                |ids| ids.extend_from_slice(&self.dependencies[range]),
+                |ids| ids.extend_from_slice(&self.batch.dependencies[range]),
                 |id| {
                     self.index
                         .block(id)
@@ -98,7 +111,7 @@ impl<R: Real> LinearizationSink for BatchSink<'_, R> {
             self.active = false;
             result?;
 
-            let mut rows = self.spare.pop().unwrap_or_default();
+            let mut rows = GaussianFactor::take_spare(self.spare, self.scratch.row_entries());
             self.scratch.take_rows(&mut rows)?;
             self.output.push((id, rows));
             Ok(())

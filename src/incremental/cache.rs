@@ -17,8 +17,6 @@ use crate::{
     tracked::InsertionOrder,
 };
 
-const ROW_SPARE_LOOKBACK: usize = 32;
-
 pub(super) struct Cache<R> {
     pub(super) index: GraphIndex,
     pub(super) rows: HashMap<FactorId, GaussianFactor<R>>,
@@ -27,6 +25,7 @@ pub(super) struct Cache<R> {
     pub(super) prior_ids: HashSet<FactorId>,
     pub(super) scratch: GaussianScratch<R>,
     pub(super) spare_rows: Vec<GaussianFactor<R>>,
+    pub(super) batch_rows: Vec<(FactorId, GaussianFactor<R>)>,
 }
 
 impl<R> Default for Cache<R> {
@@ -38,6 +37,7 @@ impl<R> Default for Cache<R> {
             prior_ids: HashSet::new(),
             scratch: GaussianScratch::default(),
             spare_rows: Vec::new(),
+            batch_rows: Vec::new(),
         }
     }
 }
@@ -55,8 +55,13 @@ impl<R: Real> Cache<R> {
         self.index = GraphIndex::default();
         self.blocks.clear();
         self.prior_ids.clear();
-        self.spare_rows
-            .extend(self.rows.drain().map(|(_, rows)| rows));
+        self.recycle_batch_rows();
+        self.spare_rows.extend(
+            self.rows
+                .drain()
+                .map(|(_, rows)| rows)
+                .filter(GaussianFactor::has_storage),
+        );
 
         states.visit(&mut RegisterBlocks {
             index: &mut self.index,
@@ -119,20 +124,16 @@ impl<R: Real> Cache<R> {
     }
 
     pub(super) fn take_spare_rows(&mut self, entries: usize) -> GaussianFactor<R> {
-        let best = self
-            .spare_rows
-            .iter()
-            .enumerate()
-            .rev()
-            .take(ROW_SPARE_LOOKBACK)
-            .min_by_key(|(_, spare)| {
-                let capacity = spare.rows.capacity();
-                (capacity < entries, capacity.abs_diff(entries))
-            })
-            .map(|(index, _)| index);
-        best.map_or_else(GaussianFactor::default, |index| {
-            self.spare_rows.swap_remove(index)
-        })
+        GaussianFactor::take_spare(&mut self.spare_rows, entries)
+    }
+
+    pub(super) fn recycle_batch_rows(&mut self) {
+        self.spare_rows.extend(
+            self.batch_rows
+                .drain(..)
+                .map(|(_, rows)| rows)
+                .filter(GaussianFactor::has_storage),
+        );
     }
 
     pub(super) fn register(
