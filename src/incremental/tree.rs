@@ -2,7 +2,10 @@
 
 pub(super) mod solve;
 
-use std::collections::{HashMap, hash_map::Entry};
+use std::{
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap, hash_map::Entry},
+};
 
 use faer::MatRef;
 
@@ -43,12 +46,18 @@ impl<R: Real> Default for Node<R> {
 pub(super) struct Tree<R: Real> {
     nodes: HashMap<BlockId, Node<R>>,
     assembly: Assembly<R>,
+    repair_heap: BinaryHeap<Reverse<Order>>,
+    pending: HashMap<Order, BlockId>,
+    tolerance: Option<R>,
 }
 
 impl<R: Real> Default for Tree<R> {
     fn default() -> Self {
         Self {
             nodes: HashMap::new(),
+            repair_heap: BinaryHeap::new(),
+            pending: HashMap::new(),
+            tolerance: None,
             assembly: Assembly {
                 qr: FrontalQr::default(),
                 front: Front::default(),
@@ -68,8 +77,22 @@ struct Assembly<R: Real> {
 
 type Input<'a, R> = (&'a [Block], MatRef<'a, R>, R);
 type Parents = (Option<BlockId>, Option<BlockId>);
+type Order = (usize, u64);
+
+#[derive(Default)]
+pub(super) struct RepairWork {
+    pub(super) nodes_rebuilt: usize,
+    pub(super) max_separator_dof: usize,
+    /// Largest frontal plus separator width, excluding the residual column.
+    pub(super) max_front: usize,
+}
 
 impl<R: Real> Tree<R> {
+    /// Rank tolerance used by the last successful rebuild.
+    pub(super) fn tolerance(&self) -> Option<R> {
+        self.tolerance
+    }
+
     /// Check all live blocks are present in strict index order before mutating.
     /// If assembly fails after validation, rebuild again before use.
     pub(super) fn rebuild(
@@ -79,6 +102,9 @@ impl<R: Real> Tree<R> {
         factors: &HashMap<FactorId, GaussianFactor<R>>,
         tolerance: Option<R>,
     ) -> Result<(), SolverError> {
+        if tolerance.is_some_and(|value| !(R::zero()..R::one()).contains(&value)) {
+            return Err(SolverError::InvalidRankTolerance);
+        }
         if blocks.len() != index.block_count() {
             return Err(EvaluationError::DimensionMismatch.into());
         }
@@ -96,6 +122,65 @@ impl<R: Real> Tree<R> {
         });
         for &id in blocks {
             self.recompute(id, index, factors, tolerance)?;
+        }
+        self.tolerance = tolerance;
+        Ok(())
+    }
+
+    /// Repair after updating the index and rows, with existing block order unchanged.
+    /// Seed all dirty live owners and new blocks. A changed tolerance requires
+    /// a rebuild and is rejected before mutation. On other errors, rebuild before use.
+    pub(super) fn repair(
+        &mut self,
+        dirty: &[BlockId],
+        index: &GraphIndex,
+        factors: &HashMap<FactorId, GaussianFactor<R>>,
+        tolerance: Option<R>,
+    ) -> Result<RepairWork, SolverError> {
+        if tolerance != self.tolerance {
+            return Err(SolverError::InvalidRankTolerance);
+        }
+        for Reverse(order) in self.repair_heap.drain() {
+            self.pending.remove(&order);
+        }
+        for &id in dirty {
+            self.enqueue_repair(id, index)?;
+        }
+
+        let mut work = RepairWork::default();
+        let mut previous = None;
+        while let Some(Reverse(order)) = self.repair_heap.pop() {
+            let id = self.pending.remove(&order).expect("queued block");
+            if previous.replace(order).is_some_and(|last| last >= order) {
+                return Err(EvaluationError::InvalidEmission.into());
+            }
+            let (old_parent, new_parent) = self.recompute(id, index, factors, tolerance)?;
+            let node = &self.nodes[&id];
+            let separator_dof = node
+                .separator
+                .last()
+                .map_or(0, |col| col.offset + col.width);
+            work.nodes_rebuilt += 1;
+            work.max_separator_dof = work.max_separator_dof.max(separator_dof);
+            work.max_front = work.max_front.max(node.delta.len() + separator_dof);
+
+            // Both paths need repair if a message moved to a different parent.
+            for parent in [old_parent, new_parent].into_iter().flatten() {
+                self.enqueue_repair(parent, index)?;
+            }
+        }
+        Ok(work)
+    }
+
+    fn enqueue_repair(&mut self, id: BlockId, index: &GraphIndex) -> Result<(), SolverError> {
+        let order = index.block(id).ok_or(KeyError::Unknown)?.order;
+        match self.pending.entry(order) {
+            Entry::Vacant(slot) => {
+                slot.insert(id);
+                self.repair_heap.push(Reverse(order));
+            }
+            Entry::Occupied(slot) if *slot.get() == id => {}
+            Entry::Occupied(_) => return Err(EvaluationError::InvalidEmission.into()),
         }
         Ok(())
     }
@@ -262,6 +347,90 @@ mod tests {
             assert!(tree.rebuild(blocks, &index, &factors, None).is_err());
             assert!(tree.nodes.is_empty());
         }
+    }
+
+    #[test]
+    fn repairs_tail_removal_without_rebuilding_history() -> Result<(), SolverError> {
+        let pool = PoolId::new();
+        let count = 32;
+        let alignment = BlockId(key(pool, count));
+        let mut blocks: Vec<_> = (0..count).map(|slot| BlockId(key(pool, slot))).collect();
+        let mut index = GraphIndex::default();
+        assert!(index.register_block(alignment, 1, (1, 0)));
+        for (sequence, &id) in blocks.iter().enumerate() {
+            assert!(index.register_block(id, 1, (0, sequence as u64 + 1)));
+        }
+        let factor_id = |slot| FactorId(key(pool, slot));
+        let mut factors = HashMap::new();
+        let mut register = |slot, dependencies: &[BlockId], row: &[f64]| {
+            let id = factor_id(slot);
+            index.register_factor(id, dependencies.iter().copied())?;
+            let columns = dependencies
+                .iter()
+                .enumerate()
+                .map(|(offset, &id)| Block {
+                    id,
+                    offset,
+                    width: 1,
+                })
+                .collect();
+            factors.insert(
+                id,
+                GaussianFactor {
+                    columns,
+                    rows: row.to_vec(),
+                    stride: row.len(),
+                },
+            );
+            Ok::<_, SolverError>(())
+        };
+        register(0, &blocks[..1], &[1., 0.])?;
+        for (slot, &id) in (0..count).zip(&blocks) {
+            register(count + slot, &[id, alignment], &[1., -1., 0.])?;
+            if slot > 0 {
+                register(
+                    slot,
+                    &blocks[slot as usize - 1..=slot as usize],
+                    &[-1., 1., -1.],
+                )?;
+            }
+        }
+        let [previous, tail] = blocks[blocks.len() - 2..] else {
+            panic!("test chain has two tail blocks");
+        };
+        blocks.push(alignment);
+        let tolerance = Some(1e-10);
+        let mut repaired = Tree::default();
+        repaired.rebuild(&blocks, &index, &factors, tolerance)?;
+        assert_eq!(repaired.tolerance(), tolerance);
+
+        let removed = factor_id(count - 1);
+        assert_eq!(index.remove_factor(removed)?, Some(previous));
+        factors.remove(&removed);
+        assert!(matches!(
+            repaired.repair(&[previous], &index, &factors, None),
+            Err(SolverError::InvalidRankTolerance)
+        ));
+        assert_eq!(repaired.nodes[&previous].parent, Some(tail));
+        let work = repaired.repair(&[previous, previous], &index, &factors, tolerance)?;
+        assert_eq!(work.nodes_rebuilt, 3);
+        assert_eq!(work.max_separator_dof, 1);
+        assert_eq!(work.max_front, 2);
+        assert_eq!(repaired.nodes[&previous].parent, Some(alignment));
+
+        let mut fresh = Tree::default();
+        fresh.rebuild(&blocks, &index, &factors, tolerance)?;
+        let solve_tail = |tree: &Tree<f64>| -> Result<_, SolverError> {
+            let mut root = [0.];
+            let mut latest = [0.];
+            tree.nodes[&alignment].front.solve(&[], &mut root)?;
+            tree.nodes[&tail].front.solve(&root, &mut latest)?;
+            Ok([root[0], latest[0], tree.nodes[&alignment].constant])
+        };
+        for (actual, expected) in solve_tail(&repaired)?.into_iter().zip(solve_tail(&fresh)?) {
+            assert!((actual - expected).abs() < 1e-12);
+        }
+        Ok(())
     }
 
     #[test]
