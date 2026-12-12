@@ -1,6 +1,7 @@
 pub(super) mod covariance;
 mod leaf;
 pub(super) mod solve;
+pub(super) mod wildfire;
 
 use std::{
     cmp::Reverse,
