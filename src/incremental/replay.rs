@@ -7,6 +7,9 @@ use crate::{
     tracked::InsertionOrder,
 };
 
+#[cfg(test)]
+mod tests;
+
 pub(super) struct ReplayInput<'a> {
     pub(super) order: &'a InsertionOrder,
     pub(super) changes: &'a [ProblemChange],
