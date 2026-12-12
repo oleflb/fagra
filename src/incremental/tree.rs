@@ -103,7 +103,7 @@ impl<R: Real> Tree<R> {
         index: &GraphIndex,
         factors: &HashMap<FactorId, GaussianFactor<R>>,
         tolerance: Option<R>,
-    ) -> Result<(), SolverError> {
+    ) -> Result<RepairWork, SolverError> {
         if tolerance.is_some_and(|value| !(R::zero()..R::one()).contains(&value)) {
             return Err(SolverError::InvalidRankTolerance);
         }
@@ -122,11 +122,12 @@ impl<R: Real> Tree<R> {
             node.children.clear();
             index.block(*id).is_some()
         });
+        let mut work = RepairWork::default();
         for &id in blocks {
-            self.recompute(id, index, factors, tolerance)?;
+            self.recompute(id, index, factors, tolerance, &mut work)?;
         }
         self.tolerance = tolerance;
-        Ok(())
+        Ok(work)
     }
 
     /// Repair after updating the index and rows, with existing block order unchanged.
@@ -156,15 +157,8 @@ impl<R: Real> Tree<R> {
             if previous.replace(order).is_some_and(|last| last >= order) {
                 return Err(EvaluationError::InvalidEmission.into());
             }
-            let (old_parent, new_parent) = self.recompute(id, index, factors, tolerance)?;
-            let node = &self.nodes[&id];
-            let separator_dof = node
-                .separator
-                .last()
-                .map_or(0, |col| col.offset + col.width);
-            work.nodes_rebuilt += 1;
-            work.max_separator_dof = work.max_separator_dof.max(separator_dof);
-            work.max_front = work.max_front.max(node.delta.len() + separator_dof);
+            let (old_parent, new_parent) =
+                self.recompute(id, index, factors, tolerance, &mut work)?;
 
             // Both paths need repair if a message moved to a different parent.
             for parent in [old_parent, new_parent].into_iter().flatten() {
@@ -194,6 +188,7 @@ impl<R: Real> Tree<R> {
         index: &GraphIndex,
         factors: &HashMap<FactorId, GaussianFactor<R>>,
         tolerance: Option<R>,
+        counters: &mut RepairWork,
     ) -> Result<Parents, SolverError> {
         let block = index.block(id).ok_or(KeyError::Unknown)?;
         let owned = block.owned.iter().map(|id| {
@@ -224,6 +219,13 @@ impl<R: Real> Tree<R> {
         std::mem::swap(&mut node.separator, &mut work.separator);
         std::mem::swap(&mut node.front, &mut work.front);
         node.delta.resize(block.width, R::zero());
+        let separator_dof = node
+            .separator
+            .last()
+            .map_or(0, |col| col.offset + col.width);
+        counters.nodes_rebuilt += 1;
+        counters.max_separator_dof = counters.max_separator_dof.max(separator_dof);
+        counters.max_front = counters.max_front.max(block.width + separator_dof);
         if old_parent != parent {
             if let Some(old) = old_parent {
                 let siblings = &mut self.nodes.get_mut(&old).expect("old parent").children;
@@ -460,7 +462,10 @@ mod tests {
         };
         let factors = HashMap::from([(id, factor)]);
         let mut tree = Tree::<f64>::default();
-        tree.rebuild(&[x, y, alignment], &index, &factors, None)?;
+        let work = tree.rebuild(&[x, y, alignment], &index, &factors, None)?;
+        assert_eq!(work.nodes_rebuilt, 3);
+        assert_eq!(work.max_separator_dof, 2);
+        assert_eq!(work.max_front, 3);
         assert!(tree.rebuild(&[x, y, y], &index, &factors, None).is_err());
         let root = &tree.nodes[&alignment];
         let (mut a, mut b, mut c) = ([0.], [0.], [0.]);
