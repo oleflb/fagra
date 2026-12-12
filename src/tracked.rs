@@ -1,11 +1,14 @@
 //! Opt-in mutation tracking. Ordinary problems contain no tracking metadata.
+use std::{collections::HashMap, convert::Infallible};
+
 use crate::{
     BatchKey, BlockId, Factor, FactorBatch, FactorId, FactorKey, KeyError, OptimizeOptions,
-    OptimizeReport, Problem, SolverError, StateKey, Variable,
+    OptimizeReport, Problem, Real, SolverError, StateKey, Variable,
     factors::{FactorSchema, FactorStore},
     key::PoolId,
+    marginalization::Priors,
     optimization::Optimizer,
-    states::StateSchema,
+    states::{StateSchema, StateVisitor},
     storage::{BatchPool, FactorPool, PoolAccess, StatePool},
 };
 
@@ -46,15 +49,63 @@ pub struct TrackedProblem<S: StateSchema, F> {
     problem: Problem<S, F>,
     changes: Vec<ProblemChange>,
     acknowledged: Option<PoolId>,
+    insertion_order: InsertionOrder,
+}
+
+#[derive(Default)]
+pub(crate) struct InsertionOrder {
+    sequences: HashMap<BlockId, u64>,
+    next: u64,
+}
+
+impl InsertionOrder {
+    /// Return the relative sequence of a live block, or `None` for a nonmember.
+    /// Full graph restore can reassign sequences.
+    #[allow(dead_code, reason = "The incremental solver will consume this API")]
+    pub(crate) fn sequence(&self, block: BlockId) -> Option<u64> {
+        self.sequences.get(&block).copied()
+    }
+
+    fn next_sequence(&mut self) -> u64 {
+        let sequence = self.next;
+        self.next = sequence
+            .checked_add(1)
+            .expect("state insertion order exhausted");
+        sequence
+    }
+
+    fn rebase<S: StateSchema>(&mut self, states: &mut S) {
+        self.sequences.clear();
+        self.next = 0;
+        let Ok(()) = states.visit(self);
+    }
+}
+
+impl<R: Real> StateVisitor<R> for InsertionOrder {
+    type Error = Infallible;
+
+    fn pool<T: Variable<Scalar = R>>(&mut self, pool: &mut StatePool<T>) -> Result<(), Infallible> {
+        for (block, _) in pool.iter() {
+            let sequence = self.next_sequence();
+            self.sequences.insert(block, sequence);
+        }
+        Ok(())
+    }
 }
 
 impl<S: StateSchema, F: FactorSchema<S, Scalar = S::Scalar>> TrackedProblem<S, F> {
     /// Begin tracking an existing problem. Its first numerical model needs a rebuild.
-    pub fn new(problem: Problem<S, F>) -> Self {
+    ///
+    /// Existing variables are ordered by schema declaration, then by dense pool order.
+    /// Subsequent additions follow insertion order across all state families.
+    pub fn new(mut problem: Problem<S, F>) -> Self {
+        let mut insertion_order = InsertionOrder::default();
+        insertion_order.rebase(problem.incremental_parts().0);
         Self {
             problem,
             changes: vec![ProblemChange::Rebuild],
             acknowledged: None,
+            insertion_order,
         }
     }
 
@@ -68,6 +119,8 @@ impl<S: StateSchema, F: FactorSchema<S, Scalar = S::Scalar>> TrackedProblem<S, F
     }
 
     /// Restore a full graph checkpoint, recording a rebuild only on success.
+    ///
+    /// Rebases insertion order to schema declaration and restored dense pool order.
     pub fn restore(
         &mut self,
         checkpoint: crate::GraphCheckpoint<S, F>,
@@ -77,6 +130,8 @@ impl<S: StateSchema, F: FactorSchema<S, Scalar = S::Scalar>> TrackedProblem<S, F
         F: crate::SnapshotSchema,
     {
         self.problem.restore(checkpoint)?;
+        let (states, _, _) = self.problem.incremental_parts();
+        self.insertion_order.rebase(states);
         self.invalidate_all();
         Ok(())
     }
@@ -91,8 +146,9 @@ impl<S: StateSchema, F: FactorSchema<S, Scalar = S::Scalar>> TrackedProblem<S, F
         &self.changes
     }
 
-    /// Run one incremental step with replayable edits or a rebuild request.
+    /// Run an incremental step with insertion order and replayable edits or a rebuild request.
     ///
+    /// State membership must stay unchanged.
     /// The solver must finish fallible work before publishing graph changes and
     /// invalidate any partial numerical cache on error. Keep the returned stamp
     /// with the accepted model, even when the step had no external edits.
@@ -100,14 +156,21 @@ impl<S: StateSchema, F: FactorSchema<S, Scalar = S::Scalar>> TrackedProblem<S, F
     pub(crate) fn update_incremental<T>(
         &mut self,
         last_stamp: Option<PoolId>,
-        update: impl FnOnce(&mut Problem<S, F>, &[ProblemChange]) -> Result<T, SolverError>,
+        update: impl FnOnce(
+            &mut S,
+            &mut F,
+            &mut Priors<S::Scalar>,
+            &[ProblemChange],
+            &InsertionOrder,
+        ) -> Result<T, SolverError>,
     ) -> Result<(PoolId, T), SolverError> {
         let changes: &[ProblemChange] = if last_stamp.is_some() && last_stamp == self.acknowledged {
             &self.changes
         } else {
             &[ProblemChange::Rebuild]
         };
-        let output = update(&mut self.problem, changes)?;
+        let (states, factors, priors) = self.problem.incremental_parts();
+        let output = update(states, factors, priors, changes, &self.insertion_order)?;
         let stamp = PoolId::new();
         self.acknowledged = Some(stamp);
         self.changes.clear();
@@ -150,8 +213,11 @@ impl<S: StateSchema, F: FactorSchema<S, Scalar = S::Scalar>> TrackedProblem<S, F
     where
         S: PoolAccess<StatePool<T>>,
     {
+        let sequence = self.insertion_order.next_sequence();
         let key = self.problem.add(value);
-        self.changes.push(ProblemChange::StateAdded(key.block_id()));
+        let block = key.block_id();
+        self.insertion_order.sequences.insert(block, sequence);
+        self.changes.push(ProblemChange::StateAdded(block));
         key
     }
 
@@ -260,6 +326,9 @@ impl<S: StateSchema, F: FactorSchema<S, Scalar = S::Scalar>> TrackedProblem<S, F
     ) -> Result<crate::MarginalizationReport, SolverError> {
         let report = self.problem.marginalize_with(blocks, options)?;
         if !blocks.is_empty() {
+            for block in blocks {
+                self.insertion_order.sequences.remove(block);
+            }
             self.invalidate_all();
         }
         Ok(report)
@@ -412,7 +481,53 @@ impl<S: StateSchema, F: FactorSchema<S, Scalar = S::Scalar>> BatchProblem<S, F>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::variable::test_support::Vector;
+    use crate::{StateStore, variable::test_support::Vector};
+
+    #[test]
+    fn insertion_order_survives_rebuild_and_rebases_on_full_restore()
+    -> Result<(), Box<dyn std::error::Error>> {
+        type Scalar = Vector<1>;
+        type Pair = Vector<2>;
+        crate::states! { States { scalars: Scalar, pairs: Pair } }
+        crate::factors! { Factors {} }
+
+        let mut problem = Problem::<States, Factors>::new();
+        let pair = problem.add(Pair::identity()).block_id();
+        let first = problem.add(Scalar::identity()).block_id();
+        let mut tracked = TrackedProblem::new(problem);
+        assert_eq!(tracked.insertion_order.sequence(first), Some(0));
+        assert_eq!(tracked.insertion_order.sequence(pair), Some(1));
+
+        let removed = tracked.add(Scalar::identity()).block_id();
+        let survivor = tracked.add(Scalar::identity()).block_id();
+        let moved = tracked.add(Scalar::identity()).block_id();
+        tracked.marginalize(&[removed])?;
+        let replacement = tracked.add(Scalar::identity()).block_id();
+        assert_eq!(replacement.0.local.slot, removed.0.local.slot);
+        assert!(tracked.marginalize(&[replacement, removed]).is_err());
+        tracked.update_incremental(None, |_, _, _, changes, order| {
+            assert_eq!(changes, &[ProblemChange::Rebuild]);
+            assert_eq!(
+                [removed, survivor, moved, replacement].map(|block| order.sequence(block)),
+                [None, Some(3), Some(4), Some(5)]
+            );
+            Ok(())
+        })?;
+
+        let checkpoint = tracked.checkpoint();
+        let discarded = tracked.add(Pair::identity()).block_id();
+        tracked.marginalize(&[survivor])?;
+        tracked.restore(checkpoint)?;
+        assert_eq!(
+            [first, moved, survivor, replacement, pair]
+                .map(|block| tracked.insertion_order.sequence(block)),
+            [Some(0), Some(1), Some(2), Some(3), Some(4)]
+        );
+        assert_eq!(tracked.insertion_order.sequence(discarded), None);
+        let newest = tracked.add(Scalar::identity()).block_id();
+        assert_eq!(tracked.insertion_order.sequence(newest), Some(5));
+        Ok(())
+    }
 
     #[test]
     fn incremental_acknowledgement_retries_and_invalidates_old_models() -> Result<(), SolverError> {
@@ -422,7 +537,7 @@ mod tests {
 
         let mut tracked = TrackedProblem::new(Problem::<States, Factors>::new());
         let key = tracked.add(Scalar::identity());
-        let (first_solver, ()) = tracked.update_incremental(None, |_, changes| {
+        let (first_solver, ()) = tracked.update_incremental(None, |_, _, _, changes, _| {
             assert_eq!(changes, &[ProblemChange::Rebuild]);
             Ok(())
         })?;
@@ -431,9 +546,9 @@ mod tests {
         tracked.set(key, Scalar::exp(&Scalar::tangent_from_slice(&[1.0])))?;
         assert!(!tracked.is_current(first_solver));
         let pending = [ProblemChange::StateSet(key.block_id())];
-        let failed = tracked.update_incremental(Some(first_solver), |problem, changes| {
+        let failed = tracked.update_incremental(Some(first_solver), |states, _, _, changes, _| {
             assert_eq!(changes, &pending);
-            assert_eq!(problem.get(key)?.log()[0], 1.0);
+            assert_eq!(states.get(key)?.log()[0], 1.0);
             Err::<(), _>(SolverError::LinearSolveFailed)
         });
         assert!(matches!(failed, Err(SolverError::LinearSolveFailed)));
@@ -441,29 +556,32 @@ mod tests {
         assert_eq!(tracked.get(key)?.log()[0], 1.0);
 
         let (first_solver, ()) =
-            tracked.update_incremental(Some(first_solver), |problem, changes| {
+            tracked.update_incremental(Some(first_solver), |states, _, _, changes, _| {
                 assert_eq!(changes, &pending);
-                problem.set(key, Scalar::exp(&Scalar::tangent_from_slice(&[2.0])))?;
+                states
+                    .pool_mut()
+                    .set(key, Scalar::exp(&Scalar::tangent_from_slice(&[2.0])))?;
                 Ok(())
             })?;
         assert!(tracked.is_current(first_solver));
         assert_eq!(tracked.get(key)?.log()[0], 2.0);
 
-        let (second_solver, ()) = tracked.update_incremental(None, |_, changes| {
+        let (second_solver, ()) = tracked.update_incremental(None, |_, _, _, changes, _| {
             assert_eq!(changes, &[ProblemChange::Rebuild]);
             Ok(())
         })?;
         assert!(!tracked.is_current(first_solver));
         assert!(tracked.is_current(second_solver));
 
-        let (next_stamp, ()) = tracked.update_incremental(Some(second_solver), |_, changes| {
-            assert!(changes.is_empty());
-            Ok(())
-        })?;
+        let (next_stamp, ()) =
+            tracked.update_incremental(Some(second_solver), |_, _, _, changes, _| {
+                assert!(changes.is_empty());
+                Ok(())
+            })?;
         assert!(!tracked.is_current(second_solver));
         assert!(tracked.is_current(next_stamp));
 
-        tracked.update_incremental(Some(first_solver), |_, changes| {
+        tracked.update_incremental(Some(first_solver), |_, _, _, changes, _| {
             assert_eq!(changes, &[ProblemChange::Rebuild]);
             Ok(())
         })?;

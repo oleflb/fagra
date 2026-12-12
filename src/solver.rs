@@ -48,6 +48,10 @@ where
         }
     }
 
+    pub(crate) fn incremental_parts(&mut self) -> (&mut S, &mut F, &mut Priors<S::Scalar>) {
+        (&mut self.states, &mut self.factors, &mut self.priors)
+    }
+
     /// Capture all logical graph contents, including marginal priors and anchors.
     ///
     /// All states, factors, batch models and payloads must implement `Clone`, and cloning must
