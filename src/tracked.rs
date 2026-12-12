@@ -3,12 +3,14 @@ use crate::{
     BatchKey, BlockId, Factor, FactorBatch, FactorId, FactorKey, KeyError, OptimizeOptions,
     OptimizeReport, Problem, SolverError, StateKey, Variable,
     factors::{FactorSchema, FactorStore},
+    key::PoolId,
     optimization::Optimizer,
     states::StateSchema,
     storage::{BatchPool, FactorPool, PoolAccess, StatePool},
 };
 
-/// Successful external changes since tracking began. Rebuild supersedes earlier edits.
+/// Pending external changes since tracking began or the last acknowledgement.
+/// Rebuild supersedes earlier edits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProblemChange {
     /// A variable was inserted.
@@ -43,6 +45,7 @@ pub enum ProblemChange {
 pub struct TrackedProblem<S: StateSchema, F> {
     problem: Problem<S, F>,
     changes: Vec<ProblemChange>,
+    acknowledged: Option<PoolId>,
 }
 
 impl<S: StateSchema, F: FactorSchema<S, Scalar = S::Scalar>> TrackedProblem<S, F> {
@@ -51,6 +54,7 @@ impl<S: StateSchema, F: FactorSchema<S, Scalar = S::Scalar>> TrackedProblem<S, F
         Self {
             problem,
             changes: vec![ProblemChange::Rebuild],
+            acknowledged: None,
         }
     }
 
@@ -85,6 +89,35 @@ impl<S: StateSchema, F: FactorSchema<S, Scalar = S::Scalar>> TrackedProblem<S, F
     /// Inspect pending changes without consuming them.
     pub fn changes(&self) -> &[ProblemChange] {
         &self.changes
+    }
+
+    /// Run one incremental step with replayable edits or a rebuild request.
+    ///
+    /// The solver must finish fallible work before publishing graph changes and
+    /// invalidate any partial numerical cache on error. Keep the returned stamp
+    /// with the accepted model, even when the step had no external edits.
+    #[allow(dead_code, reason = "The incremental solver will consume this API")]
+    pub(crate) fn update_incremental<T>(
+        &mut self,
+        last_stamp: Option<PoolId>,
+        update: impl FnOnce(&mut Problem<S, F>, &[ProblemChange]) -> Result<T, SolverError>,
+    ) -> Result<(PoolId, T), SolverError> {
+        let changes: &[ProblemChange] = if last_stamp.is_some() && last_stamp == self.acknowledged {
+            &self.changes
+        } else {
+            &[ProblemChange::Rebuild]
+        };
+        let output = update(&mut self.problem, changes)?;
+        let stamp = PoolId::new();
+        self.acknowledged = Some(stamp);
+        self.changes.clear();
+        Ok((stamp, output))
+    }
+
+    /// Check the model stamp before serving an incremental query.
+    #[allow(dead_code, reason = "The incremental solver will consume this API")]
+    pub(crate) fn is_current(&self, stamp: PoolId) -> bool {
+        self.acknowledged == Some(stamp) && self.changes.is_empty()
     }
 
     /// Request a full rebuild, superseding pending changes.
@@ -373,5 +406,67 @@ impl<S: StateSchema, F: FactorSchema<S, Scalar = S::Scalar>> BatchProblem<S, F>
     ) -> Result<OptimizeReport<S::Scalar>, SolverError> {
         self.invalidate_all();
         self.problem.optimize_with(solver, options)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::variable::test_support::Vector;
+
+    #[test]
+    fn incremental_acknowledgement_retries_and_invalidates_old_models() -> Result<(), SolverError> {
+        type Scalar = Vector<1>;
+        crate::states! { States { values: Scalar } }
+        crate::factors! { Factors {} }
+
+        let mut tracked = TrackedProblem::new(Problem::<States, Factors>::new());
+        let key = tracked.add(Scalar::identity());
+        let (first_solver, ()) = tracked.update_incremental(None, |_, changes| {
+            assert_eq!(changes, &[ProblemChange::Rebuild]);
+            Ok(())
+        })?;
+        assert!(tracked.is_current(first_solver));
+
+        tracked.set(key, Scalar::exp(&Scalar::tangent_from_slice(&[1.0])))?;
+        assert!(!tracked.is_current(first_solver));
+        let pending = [ProblemChange::StateSet(key.block_id())];
+        let failed = tracked.update_incremental(Some(first_solver), |problem, changes| {
+            assert_eq!(changes, &pending);
+            assert_eq!(problem.get(key)?.log()[0], 1.0);
+            Err::<(), _>(SolverError::LinearSolveFailed)
+        });
+        assert!(matches!(failed, Err(SolverError::LinearSolveFailed)));
+        assert_eq!(tracked.changes(), &pending);
+        assert_eq!(tracked.get(key)?.log()[0], 1.0);
+
+        let (first_solver, ()) =
+            tracked.update_incremental(Some(first_solver), |problem, changes| {
+                assert_eq!(changes, &pending);
+                problem.set(key, Scalar::exp(&Scalar::tangent_from_slice(&[2.0])))?;
+                Ok(())
+            })?;
+        assert!(tracked.is_current(first_solver));
+        assert_eq!(tracked.get(key)?.log()[0], 2.0);
+
+        let (second_solver, ()) = tracked.update_incremental(None, |_, changes| {
+            assert_eq!(changes, &[ProblemChange::Rebuild]);
+            Ok(())
+        })?;
+        assert!(!tracked.is_current(first_solver));
+        assert!(tracked.is_current(second_solver));
+
+        let (next_stamp, ()) = tracked.update_incremental(Some(second_solver), |_, changes| {
+            assert!(changes.is_empty());
+            Ok(())
+        })?;
+        assert!(!tracked.is_current(second_solver));
+        assert!(tracked.is_current(next_stamp));
+
+        tracked.update_incremental(Some(first_solver), |_, changes| {
+            assert_eq!(changes, &[ProblemChange::Rebuild]);
+            Ok(())
+        })?;
+        Ok(())
     }
 }
