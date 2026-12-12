@@ -1,6 +1,7 @@
 #![allow(dead_code, reason = "The incremental solver will consume the forest")]
 
 pub(super) mod covariance;
+mod leaf;
 pub(super) mod solve;
 
 use std::{
@@ -23,8 +24,6 @@ struct Node<R: Real> {
     children: Vec<BlockId>,
     separator: Vec<Block>,
     front: Front<R>,
-    /// Irreducible cost from owned contributions in this subtree.
-    constant: R,
     delta: Vec<R>,
 }
 
@@ -36,16 +35,17 @@ impl<R: Real> Default for Node<R> {
             children: Vec::new(),
             separator: Vec::new(),
             front: Front::default(),
-            constant: R::zero(),
             delta: Vec::new(),
         }
     }
 }
 
-/// The forest covers owned factors only. Ownerless residuals and the graph prior
-/// constant remain with the caller.
+/// The forest covers owned factors only. Each front keeps its local irreducible
+/// cost; retirement transfers that cost to the graph along with the leaf message.
+/// Ownerless residuals and the graph prior constant remain with the caller.
 pub(super) struct Tree<R: Real> {
     nodes: HashMap<BlockId, Node<R>>,
+    spare_nodes: Vec<Node<R>>,
     assembly: Assembly<R>,
     repair_heap: BinaryHeap<Reverse<Order>>,
     pending: HashMap<Order, BlockId>,
@@ -56,6 +56,7 @@ impl<R: Real> Default for Tree<R> {
     fn default() -> Self {
         Self {
             nodes: HashMap::new(),
+            spare_nodes: Vec::with_capacity(1),
             repair_heap: BinaryHeap::new(),
             pending: HashMap::new(),
             tolerance: None,
@@ -76,7 +77,7 @@ struct Assembly<R: Real> {
     offsets: HashMap<BlockId, usize>,
 }
 
-type Input<'a, R> = (&'a [Block], MatRef<'a, R>, R);
+type Input<'a, R> = (&'a [Block], MatRef<'a, R>);
 type Parents = (Option<BlockId>, Option<BlockId>);
 type Order = (usize, u64);
 
@@ -187,7 +188,7 @@ impl<R: Real> Tree<R> {
     }
 
     /// Replace one front after its children are current; return (old, new) parent.
-    pub(super) fn recompute(
+    fn recompute(
         &mut self,
         id: BlockId,
         index: &GraphIndex,
@@ -203,23 +204,25 @@ impl<R: Real> Tree<R> {
             }
             let height = factor.rows.len() / stride;
             let matrix = MatRef::from_row_major_slice(&factor.rows, height, stride);
-            Ok((factor.columns.as_slice(), matrix, R::zero()))
+            Ok((factor.columns.as_slice(), matrix))
         });
         let node = self.nodes.get(&id);
         let children = node.into_iter().flat_map(|node| &node.children);
         let messages = children.map(|child| {
             let child = &self.nodes[child];
             let (matrix, _) = child.front.message();
-            Ok((child.separator.as_slice(), matrix, child.constant))
+            Ok((child.separator.as_slice(), matrix))
         });
         let work = &mut self.assembly;
-        let constant = work.assemble(index, id, owned.chain(messages), tolerance)?;
+        work.assemble(index, id, owned.chain(messages), tolerance)?;
         let parent = work.separator.first().map(|block| block.id);
-        let node = self.nodes.entry(id).or_default();
+        let node = self
+            .nodes
+            .entry(id)
+            .or_insert_with(|| self.spare_nodes.pop().unwrap_or_default());
         let (old_parent, old_position) = (node.parent, node.child_position);
         std::mem::swap(&mut node.separator, &mut work.separator);
         std::mem::swap(&mut node.front, &mut work.front);
-        node.constant = constant;
         node.delta.resize(block.width, R::zero());
         if old_parent != parent {
             if let Some(old) = old_parent {
@@ -231,7 +234,11 @@ impl<R: Real> Tree<R> {
                 }
             }
             let position = parent.map_or(0, |parent| {
-                let siblings = &mut self.nodes.entry(parent).or_default().children;
+                let siblings = &mut self
+                    .nodes
+                    .entry(parent)
+                    .or_insert_with(|| self.spare_nodes.pop().unwrap_or_default())
+                    .children;
                 siblings.push(id);
                 siblings.len() - 1
             });
@@ -250,20 +257,18 @@ impl<R: Real> Assembly<R> {
         id: BlockId,
         inputs: impl Iterator<Item = Result<Input<'a, R>, SolverError>> + Clone,
         tolerance: Option<R>,
-    ) -> Result<R, SolverError> {
+    ) -> Result<(), SolverError> {
         let frontal = index.block(id).ok_or(KeyError::Unknown)?;
         self.separator.clear();
         self.offsets.clear();
         self.offsets.insert(id, 0);
         let mut height = 0usize;
-        let mut constant = R::zero();
         for input in inputs.clone() {
-            let (columns, matrix, cost) = input?;
+            let (columns, matrix) = input?;
             let rows = matrix.nrows();
             height = height
                 .checked_add(rows)
                 .ok_or(EvaluationError::DimensionMismatch)?;
-            constant += cost;
             for col in columns {
                 let block = index.block(col.id).ok_or(KeyError::Unknown)?;
                 let end = col.offset.saturating_add(col.width);
@@ -300,7 +305,7 @@ impl<R: Real> Assembly<R> {
         self.qr.matrix.as_mut().fill(R::zero());
         let mut start = 0;
         for input in inputs {
-            let (columns, matrix, _) = input?;
+            let (columns, matrix) = input?;
             for col in columns {
                 let target = self.offsets[&col.id];
                 for j in 0..col.width {
@@ -314,13 +319,7 @@ impl<R: Real> Assembly<R> {
             }
             start += matrix.nrows();
         }
-        self.front
-            .eliminate(&mut self.qr, frontal.width, tolerance)?;
-        constant += self.front.message().1;
-        if !constant.is_finite() {
-            return Err(EvaluationError::InvalidEvaluation.into());
-        }
-        Ok(constant)
+        self.front.eliminate(&mut self.qr, frontal.width, tolerance)
     }
 }
 
@@ -426,7 +425,8 @@ mod tests {
             let mut latest = [0.];
             tree.nodes[&alignment].front.solve(&[], &mut root)?;
             tree.nodes[&tail].front.solve(&root, &mut latest)?;
-            Ok([root[0], latest[0], tree.nodes[&alignment].constant])
+            let constant = tree.nodes.values().map(|node| node.front.message().1).sum();
+            Ok([root[0], latest[0], constant])
         };
         for (actual, expected) in solve_tail(&repaired)?.into_iter().zip(solve_tail(&fresh)?) {
             assert!((actual - expected).abs() < 1e-12);
@@ -467,7 +467,8 @@ mod tests {
         root.front.solve(&[], &mut a)?;
         tree.nodes[&y].front.solve(&a, &mut b)?;
         tree.nodes[&x].front.solve(&[b[0], a[0]], &mut c)?;
-        for (actual, expected) in [(a[0], 7.), (b[0], 5.), (c[0], 3.), (root.constant, 1.)] {
+        let constant = tree.nodes.values().map(|node| node.front.message().1).sum();
+        for (actual, expected) in [(a[0], 7.), (b[0], 5.), (c[0], 3.), (constant, 1.)] {
             assert!((actual - expected).abs() < 1e-12);
         }
         assert_eq!(tree.nodes[&x].parent, Some(y));
