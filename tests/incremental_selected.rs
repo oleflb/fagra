@@ -1,10 +1,17 @@
+use std::collections::VecDeque;
+
 use faer::MatRef;
 use faer_ext::nalgebra::{Const, DefaultAllocator, SMatrix, SVector};
 use fagra::{
-    BlockId, DenseQr, EvaluationError, Factor, GaussNewton, IncrementalGaussNewton, Jacobian,
-    JacobianBlock, KeyError, LinearizationSink, Problem, SelectedSession, SolverError, StateKey,
-    StateStore, Tangent, TrackedProblem, Variable,
+    BlockId, DenseQr, EvaluationError, Factor, GaussNewton, IncrementalGaussNewton,
+    IncrementalOptions, Jacobian, JacobianBlock, KeyError, LinearizationSink, Problem,
+    Relinearization, SelectedSession, SolverError, StateKey, StateStore, Tangent, TrackedProblem,
+    Variable,
 };
+
+#[path = "support/allocations.rs"]
+#[allow(dead_code, reason = "This test uses the untimed allocation counter")]
+mod allocations;
 
 #[derive(Clone)]
 struct Point<const N: usize>(SVector<f64, N>);
@@ -238,5 +245,80 @@ fn selected_window_preserves_full_history_through_retirement() -> Result<(), Sol
         full_last.block_id(),
     ])?;
     near((actual - expected).norm_max(), "reconstructed covariance");
+    Ok(())
+}
+
+#[test]
+fn warmed_selected_windows_bound_allocations_and_work() -> Result<(), SolverError> {
+    let options = IncrementalOptions {
+        relinearization: Relinearization::Thresholds,
+        ..Default::default()
+    };
+    for window in [4, 40] {
+        let mut session = Session::new(
+            TrackedProblem::new(Graph::new()),
+            IncrementalGaussNewton::new(),
+        );
+        let alignment = session.add(Alignment::identity());
+        session.set_ordering_group(alignment, 1)?;
+        // Constant Jacobians do not need refreshes as the estimates move.
+        session.set_relinearization_threshold(alignment, Tangent::<Alignment>::repeat(1e12))?;
+        let append = |session: &mut Session, frames: &mut VecDeque<Frame>, sample| {
+            let current = session.add(Position::identity());
+            session.add_factor(Reading {
+                previous: frames.back().copied(),
+                current,
+                alignment,
+                sample,
+            })?;
+            frames.push_back(current);
+            Ok::<_, SolverError>([current.block_id(), alignment.block_id()])
+        };
+
+        // Establish spare capacity for hash table churn before settling at the target size.
+        let peak = 2 * (window + 2);
+        let mut frames = VecDeque::with_capacity(peak);
+        let mut requested = append(&mut session, &mut frames, 0)?;
+        session.set_relinearization_threshold(frames[0], Tangent::<Position>::repeat(1e12))?;
+        for sample in 1..peak {
+            requested = append(&mut session, &mut frames, sample)?;
+        }
+        session.update_selected(&options, &requested)?;
+        while frames.len() > window {
+            let oldest = frames.pop_front().ok_or(KeyError::Unknown)?;
+            session.retire_leaf(oldest.block_id())?;
+        }
+
+        let mut cycle = |sample| {
+            let requested = append(&mut session, &mut frames, sample)?;
+            let work = session.update_selected(&options, &requested)?;
+            let oldest = frames.pop_front().ok_or(KeyError::Unknown)?;
+            let retired = session.retire_leaf(oldest.block_id())?;
+            let covariance = session.joint_covariance_view(&requested)?.matrix();
+            Ok::<_, SolverError>((work, retired, covariance[(0, 0)]))
+        };
+        // Rotate the active slots through the full append/update/retire/query cycle.
+        let warm_end = peak + 4 * (window + 1);
+        for sample in peak..warm_end {
+            cycle(sample)?;
+        }
+        for sample in warm_end..warm_end + 64 {
+            let (result, calls) = allocations::counted(|| cycle(sample));
+            let (work, retired, variance) = result?;
+            assert_eq!(calls, 0, "window {window}, sample {sample}");
+            assert!(!work.rebuilt);
+            assert_eq!(work.factors_linearized, 1);
+            assert_eq!(work.dependencies_visited, 3);
+            assert_eq!(work.blocks_relinearized, 0);
+            assert_eq!(work.blocks_solved, 2);
+            assert_eq!(work.prior_blocks_solved, 0);
+            assert!(work.nodes_rebuilt <= 3, "{work:?}");
+            assert!(work.max_separator_dof <= 3, "{work:?}");
+            assert!(work.max_front <= 4, "{work:?}");
+            assert_eq!(retired.removed_states, 1);
+            assert_eq!(retired.absorbed_priors, 1);
+            assert!(variance.is_finite() && variance > 0.0);
+        }
+    }
     Ok(())
 }
