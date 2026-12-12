@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use faer::traits::math_utils::{infinity, max};
 
+use super::scheduling::WorkBudget;
 use crate::{
     BlockId, EvaluationError, Real, SolverError, StateKey, StateStore, Tangent, TrackedProblem,
     Variable, factors::FactorSchema, key::PoolId, states::StateSchema,
@@ -43,6 +44,15 @@ pub enum Relinearization {
     Full,
     /// Refresh when any coordinate reaches its threshold, or on any motion if unset.
     Thresholds,
+    /// Apply a work budget to threshold-eligible refreshes.
+    ///
+    /// The budget estimates optional refresh work from cached rows and fronts before
+    /// replaying edits. Edits and rebuilds bypass the budget, so it does not cap total update work.
+    ///
+    /// Deferred points are reconsidered even when absent from the last solve. A point's
+    /// deferral age resets if it is refreshed, explicitly reset, retired, or falls below threshold.
+    /// Rebuilding or switching away from this policy clears all deferrals.
+    Budgeted(WorkBudget),
 }
 
 pub(super) struct ThresholdPolicy<R> {
@@ -100,7 +110,7 @@ impl<R: Real> ThresholdPolicy<R> {
                     validate_displacement(width, delta)?;
                     delta.iter().any(|&value| value != R::zero())
                 }
-                Relinearization::Thresholds => {
+                Relinearization::Thresholds | Relinearization::Budgeted(_) => {
                     self.normalized_displacement(block, width, delta)? >= R::one()
                 }
             };

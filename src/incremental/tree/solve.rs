@@ -7,7 +7,7 @@ use super::Tree;
 pub(in crate::incremental) struct SolveScratch<R> {
     path: Vec<BlockId>,
     visited: HashSet<BlockId>,
-    /// Blocks solved by the last successful call, with ancestors before descendants.
+    /// Blocks from the last solve and its extensions, with ancestors before descendants.
     pub(in crate::incremental) solved: Vec<BlockId>,
     separator: Vec<R>,
 }
@@ -32,7 +32,23 @@ impl<R: Real> Tree<R> {
         scratch: &mut SolveScratch<R>,
     ) -> Result<usize, SolverError> {
         scratch.solved.clear();
-        let result = self.solve_paths(requested, scratch);
+        self.solve_additional(requested.iter().copied(), scratch)
+    }
+
+    /// Extend a live, ancestor-closed solve for the same model, returning only newly solved blocks.
+    /// After an error, deltas may be partially updated and `scratch.solved` is empty.
+    pub(in crate::incremental) fn solve_additional(
+        &mut self,
+        requested: impl IntoIterator<Item = BlockId>,
+        scratch: &mut SolveScratch<R>,
+    ) -> Result<usize, SolverError> {
+        let mut requested = requested.into_iter();
+        let Some(first) = requested.next() else {
+            return Ok(0);
+        };
+        let previous_count = scratch.solved.len();
+        scratch.visited.extend(scratch.solved.iter().copied());
+        let result = self.solve_paths(std::iter::once(first).chain(requested), scratch);
         // Remove just this call's marks; clearing the hash table scans its retained capacity.
         for id in &scratch.solved {
             scratch.visited.remove(id);
@@ -41,7 +57,7 @@ impl<R: Real> Tree<R> {
             scratch.path.clear();
             scratch.solved.clear();
         }
-        result
+        result.map(|()| scratch.solved.len() - previous_count)
     }
 
     /// Borrow the stored delta for a live block. Only solved blocks have current deltas.
@@ -51,10 +67,10 @@ impl<R: Real> Tree<R> {
 
     fn solve_paths(
         &mut self,
-        requested: &[BlockId],
+        requested: impl Iterator<Item = BlockId>,
         scratch: &mut SolveScratch<R>,
-    ) -> Result<usize, SolverError> {
-        for &id in requested {
+    ) -> Result<(), SolverError> {
+        for id in requested {
             let mut next = Some(id);
             while let Some(id) = next {
                 if scratch.visited.contains(&id) {
@@ -65,7 +81,7 @@ impl<R: Real> Tree<R> {
             }
             while let Some(id) = scratch.path.pop() {
                 scratch.separator.clear();
-                // Every separator block is an ancestor, already solved on this call.
+                // Every separator block is an ancestor with a current delta.
                 for block in &self.nodes[&id].separator {
                     scratch.separator.extend_from_slice(self.delta(block.id));
                 }
@@ -75,7 +91,7 @@ impl<R: Real> Tree<R> {
                 scratch.solved.push(id);
             }
         }
-        Ok(scratch.solved.len())
+        Ok(())
     }
 }
 
@@ -143,8 +159,11 @@ fn solves_only_requested_paths_and_reuses_scratch() -> Result<(), SolverError> {
     for (id, expected) in [(x, 2.), (y, 0.), (parent, 1.), (root, 3.)] {
         assert!((tree.delta(id)[0] - expected).abs() < 1e-12);
     }
-    assert_eq!(tree.solve(&blocks, &mut scratch)?, 4);
+    assert_eq!(tree.solve_additional([parent, y, y], &mut scratch)?, 1);
+    assert_eq!(tree.solve_additional([root, y], &mut scratch)?, 0);
+    assert_eq!(scratch.solved, [root, parent, x, y]);
     assert!((tree.delta(y)[0] - 4.).abs() < 1e-12);
+    assert_eq!(tree.solve(&blocks, &mut scratch)?, 4);
     assert!(matches!(
         tree.solve(&[x, unknown], &mut scratch),
         Err(SolverError::Key(KeyError::Unknown))

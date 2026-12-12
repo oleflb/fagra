@@ -163,6 +163,13 @@ small. `Thresholds` checks only blocks from the last estimate backsolve
 on any motion for families without limits. Unchecked motion can defer
 relinearization; see `work.prior_blocks_solved` and `work.historical_unchecked`.
 
+`Relinearization::Budgeted(fagra::WorkBudget { max_work: 50_000, max_deferral: 3 })`
+applies the same thresholds and limits optional refreshes. The estimate counts
+cached row entries plus the cube of each affected front width, sharing costs
+across candidates. It uses the pre-edit graph and is not a time deadline.
+Edits and requested solves always run. After three deferrals an eligible point
+is forced even over budget; `work.refresh_work` reports the decision.
+
 Pending edits make session estimates and cached covariance stale. Even on a
 current session, `estimate` returns `KeyError::Stale` for live, unpublished keys.
 `materialize_all()` publishes the rest without taking another nonlinear step.
@@ -183,6 +190,7 @@ solver and graph, with no pending edits.
 [The rolling example](examples/incremental.rs) defaults to batch `DenseQr` with
 fresh covariance. Run `cargo run --release --example incremental -- 10 4 100 selected`
 for [selected updates, cached covariance, and leaf retirement](examples/incremental/selected.rs).
+See [rolling performance measurements](docs/incremental-performance.md) for the workload and limits.
 
 ## Quick start: one scalar and one prior
 

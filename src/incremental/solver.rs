@@ -5,6 +5,7 @@ use super::{
     points,
     policy::{IncrementalOptions, Relinearization, ThresholdPolicy},
     replay::{Replay, ReplayInput},
+    scheduling::{RefreshScheduler, WorkReport},
     tree::{Tree, solve::SolveScratch},
 };
 use crate::{
@@ -34,10 +35,12 @@ pub struct UpdateStatistics {
     pub max_front: usize,
     /// Blocks backsolved in the updated model, including ancestors of requested blocks.
     pub blocks_solved: usize,
-    /// Blocks backsolved in the previous model to recover full relinearization history.
+    /// Blocks backsolved in the previous model to recover relinearization history.
     pub prior_blocks_solved: usize,
     /// Previous-model blocks outside the last backsolve whose movement was unchecked by thresholding.
     pub historical_unchecked: usize,
+    /// Budget selection work when the budgeted policy ran.
+    pub refresh_work: Option<WorkReport>,
 }
 
 /// Reuse linearized factors and a square-root elimination forest across Gauss–Newton steps.
@@ -59,6 +62,7 @@ pub struct IncrementalGaussNewton<S: IncrementalStates> {
     pub(super) thresholds: ThresholdPolicy<S::Scalar>,
     pub(super) replay: Replay,
     pub(super) recentered: Vec<BlockId>,
+    scheduler: RefreshScheduler<S::Scalar>,
     resets: HashSet<BlockId>,
     pub(super) query: super::query::QueryScratch<S::Scalar>,
     pub(super) retirement: super::retirement::transfer::RetirementScratch<S::Scalar>,
@@ -76,6 +80,7 @@ impl<S: IncrementalStates> Default for IncrementalGaussNewton<S> {
             thresholds: ThresholdPolicy::default(),
             replay: Replay::default(),
             recentered: Vec::new(),
+            scheduler: RefreshScheduler::default(),
             resets: HashSet::new(),
             query: Default::default(),
             retirement: Default::default(),
@@ -120,9 +125,12 @@ impl<S: IncrementalStates> IncrementalGaussNewton<S> {
         let (stamp, statistics) =
             problem.update_incremental(last_stamp, |states, factors, priors, changes, order| {
                 let mut statistics = UpdateStatistics::default();
-                let work = if changes.contains(&ProblemChange::Rebuild)
-                    || tolerance != self.tree.tolerance()
-                {
+                let rebuild =
+                    changes.contains(&ProblemChange::Rebuild) || tolerance != self.tree.tolerance();
+                if rebuild || !matches!(options.relinearization, Relinearization::Budgeted(_)) {
+                    self.scheduler.clear_deferrals();
+                }
+                let work = if rebuild {
                     self.recentered.clear();
                     self.resets.clear();
                     self.replay = Replay::default();
@@ -188,6 +196,14 @@ impl<S: IncrementalStates> IncrementalGaussNewton<S> {
                     self.tree.solve(&self.cache.blocks, &mut self.solve)?;
             }
             Relinearization::Thresholds => statistics.historical_unchecked = unsolved,
+            Relinearization::Budgeted(_) => {
+                if unsolved != 0 {
+                    statistics.prior_blocks_solved = self
+                        .tree
+                        .solve_additional(self.scheduler.deferred(&self.cache), &mut self.solve)?;
+                }
+                statistics.historical_unchecked = previous_count - self.solve.solved.len();
+            }
             Relinearization::Full => {}
         }
         debug_assert!(mode != Relinearization::Full || self.solve.solved.len() == previous_count);
@@ -207,6 +223,15 @@ impl<S: IncrementalStates> IncrementalGaussNewton<S> {
             });
         self.thresholds
             .select_relinearization(mode, candidates, &mut self.recentered)?;
+        if let Relinearization::Budgeted(budget) = mode {
+            statistics.refresh_work = Some(self.scheduler.select(
+                budget,
+                &self.thresholds,
+                &self.cache,
+                &self.tree,
+                &mut self.recentered,
+            )?);
+        }
         for &id in &self.recentered {
             points::recenter(states, &mut self.points, id, self.tree.delta(id))?;
         }

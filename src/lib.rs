@@ -107,6 +107,7 @@ pub use error::{EvaluationError, KeyError, SolverError};
 pub use factors::{Factor, FactorBatch, FactorSelection};
 pub use incremental::{
     IncrementalGaussNewton, IncrementalOptions, Relinearization, SelectedSession, UpdateStatistics,
+    WorkBudget, WorkReport,
 };
 pub use key::{BatchKey, BlockId, FactorId, FactorKey, StateKey};
 pub use linearization::{JacobianBlock, LinearizationSink};
