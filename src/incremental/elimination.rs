@@ -12,12 +12,12 @@ use crate::{
 
 pub(super) struct Front<R: Real> {
     /// Upper triangular frontal block in pivot order, then natural separator and residual.
-    pub(super) conditional: MatrixBuffer<R>,
+    conditional: MatrixBuffer<R>,
     /// Maps pivoted frontal columns to their original indices.
-    pub(super) permutation: Vec<usize>,
+    permutation: Vec<usize>,
     /// Compressed rows in natural separator order, with the residual in the last column.
-    pub(super) message: MatrixBuffer<R>,
-    pub(super) constant: R,
+    message: MatrixBuffer<R>,
+    constant: R,
 }
 
 impl<R: Real> Default for Front<R> {
@@ -32,6 +32,11 @@ impl<R: Real> Default for Front<R> {
 }
 
 impl<R: Real> Front<R> {
+    /// Borrow the outgoing `[separator | residual]` rows and their irreducible cost.
+    pub(super) fn message(&self) -> (MatRef<'_, R>, R) {
+        (self.message.as_ref(), self.constant)
+    }
+
     /// Factor an assembled `[frontal | separator | residual]` in place.
     ///
     /// On error the front is empty and cannot be solved. Storage is retained for reuse.
@@ -135,6 +140,58 @@ impl<R: Real> Front<R> {
         }
         Ok(())
     }
+
+    /// Solve one column of `Rᵀ Y = E` through this front.
+    ///
+    /// Read `frontal_rhs` in original column order and solve `Rffᵀ y = Pᵀ frontal_rhs`,
+    /// where `P` is the frontal column permutation. Write `y` in conditional row
+    /// order to `output`, which must have the same length as `frontal_rhs`.
+    /// Subtract `Rfsᵀ y` from `separator_rhs` in natural separator order for the next front.
+    /// Both output slices are caller-owned scratch and may be partially updated on error.
+    pub(super) fn solve_transpose(
+        &self,
+        frontal_rhs: &[R],
+        separator_rhs: &mut [R],
+        output: &mut [R],
+    ) -> Result<(), SolverError> {
+        let width = self.conditional.nrows();
+        if frontal_rhs.len() != width
+            || output.len() != width
+            || self.conditional.ncols().checked_sub(width + 1) != Some(separator_rhs.len())
+        {
+            return Err(EvaluationError::DimensionMismatch.into());
+        }
+        if frontal_rhs
+            .iter()
+            .chain(separator_rhs.iter())
+            .any(|value| !value.is_finite())
+        {
+            return Err(EvaluationError::InvalidEvaluation.into());
+        }
+
+        for row in 0..width {
+            let mut value = frontal_rhs[self.permutation[row]];
+            for (col, &solved) in output[..row].iter().enumerate() {
+                value -= self.conditional[(col, row)] * solved;
+            }
+            let solved = value / self.conditional[(row, row)];
+            if !solved.is_finite() {
+                return Err(SolverError::LinearSolveFailed);
+            }
+            output[row] = solved;
+        }
+        for (col, rhs) in separator_rhs.iter_mut().enumerate() {
+            let mut value = *rhs;
+            for (row, &solved) in output.iter().enumerate() {
+                value -= self.conditional[(row, width + col)] * solved;
+            }
+            if !value.is_finite() {
+                return Err(SolverError::LinearSolveFailed);
+            }
+            *rhs = value;
+        }
+        Ok(())
+    }
 }
 
 fn is_finite<R: Real>(matrix: MatRef<'_, R>) -> bool {
@@ -163,8 +220,9 @@ fn pivoted_front_solves_and_preserves_the_separator_objective() {
     front.eliminate(&mut qr, 2, None).unwrap();
     assert_eq!(front.permutation, [1, 0]);
     assert_eq!(front.conditional[(1, 0)], 0.0);
-    assert_eq!(front.message.nrows(), 2);
-    assert!((front.constant - 4.5).abs() < 1e-12);
+    let (message, constant) = front.message();
+    assert_eq!(message.nrows(), 2);
+    assert!((constant - 4.5).abs() < 1e-12);
 
     for [x, y] in [[3.0, -1.0], [-2.0, 4.0]] {
         let mut delta = [f64::NAN; 2];
@@ -173,9 +231,8 @@ fn pivoted_front_solves_and_preserves_the_separator_objective() {
         let residuals = rows.map(|[ca, cb, cx, cy, r]| ca * a + cb * b + cx * x + cy * y + r);
         assert!(residuals[..2].iter().all(|r| r.abs() < 1e-12));
         let expected = 0.5 * residuals.iter().map(|r| r * r).sum::<f64>();
-        let actual = (0..front.message.nrows()).fold(front.constant, |sum, row| {
-            let r =
-                front.message[(row, 0)] * x + front.message[(row, 1)] * y + front.message[(row, 2)];
+        let actual = (0..message.nrows()).fold(constant, |sum, row| {
+            let r = message[(row, 0)] * x + message[(row, 1)] * y + message[(row, 2)];
             sum + 0.5 * r * r
         });
         assert!((actual - expected).abs() < 1e-12);
@@ -187,4 +244,38 @@ fn pivoted_front_solves_and_preserves_the_separator_objective() {
     assert_eq!(front.message.shape(), (0, 0));
     assert!(front.permutation.is_empty());
     assert_eq!(front.constant, 0.0);
+}
+
+#[cfg(test)]
+#[test]
+fn transpose_solve_matches_pivoted_solution_and_covariance_cross_term() {
+    let mut front = Front::<f64> {
+        permutation: vec![1, 0],
+        ..Front::default()
+    };
+    front.conditional.resize(2, 5);
+    front.conditional.as_mut().copy_from(faer::mat![
+        [2.0, 1.0, 3.0, -2.0, 9.0],
+        [0.0, 2.0, 4.0, 2.0, -7.0]
+    ]);
+
+    let mut frontal_column = [f64::NAN; 2];
+    let mut frontal_tail = [0.0; 2];
+    front
+        .solve_transpose(&[0.0, 1.0], &mut frontal_tail, &mut frontal_column)
+        .unwrap();
+    assert_eq!(frontal_column, [0.5, -0.25]);
+    assert_eq!(frontal_tail, [-0.5, 1.5]);
+
+    let mut separator_column = [f64::NAN; 2];
+    let mut separator_tail = [1.0, 0.0];
+    front
+        .solve_transpose(&[0.0; 2], &mut separator_tail, &mut separator_column)
+        .unwrap();
+    assert_eq!(separator_column, [0.0; 2]);
+    assert_eq!(separator_tail, [1.0, 0.0]);
+
+    // The separator basis has zero frontal rows, and the parent block is 2I.
+    let cross = (frontal_tail[0] * separator_tail[0] + frontal_tail[1] * separator_tail[1]) / 4.0;
+    assert_eq!(cross, -0.125);
 }
