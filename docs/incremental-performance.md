@@ -187,3 +187,19 @@ For each work counter, median and p95 were identical across both runs, including
 3. **Empty and invalidation:** After retirement, time a second `update_selected` with the same requested blocks. For empty, leave the graph synchronized with no pending edits. For invalidation, first call `invalidate_factor` on the saved camera key at deque index `99 - age`, leaving its measurement unchanged. Age 0 is newest; age 99 is oldest.
 
 Start the timer immediately before the measured `update_selected` and stop it on return. Appending, marking the factor stale, reading estimates, querying covariance, and retiring the leaf are all outside the timer.
+
+## Ordinary batch across revisions
+
+Compared `5a22e73` with `373440e` using the existing release benchmarks on the Ryzen host above (Rust 1.100.1, pinned to CPU 2). Each pair ran the baseline first, then the newer binary in a fresh process. The warmed dense GN chain used 12 pairs with one measured solve per process. Nonlinear GN/LM scalar chains used six pairs; the table reports medians of process medians (31 measured solves per case after three warm-ups).
+
+| Workload | Baseline → newer median | Median paired change | Newer slower |
+|---|---:|---:|---:|
+| Dense GN, 1,000 DOF | 5.640 → 5.654 ms | +0.04% | 6/12 pairs |
+| Square LM, 256 DOF | 191.0 → 193.0 µs | +1.04% | 6/6 pairs |
+| Log GN, 256 DOF (time to error) | 134.1 → 136.3 µs | +1.83% | 6/6 pairs |
+
+The other ten nonlinear cases had median paired changes from −2.29% to −0.01%. Per revision, 1,488 of 2,232 nonlinear solves met the accuracy criterion, 372 missed it and 372 returned API errors. Outcomes and work counts for the median-time solves matched by case. Every dense solve accepted one step, and all measured solves allocated zero heap memory on the measured thread.
+
+There was no broad slowdown on these warm synthetic workloads; one successful case was consistently about 1% slower. These timings do not cover cold solves, real datasets, or rolling updates.
+
+**Reproduce:** Build both revisions with `cargo test --locked --release --test optimizer --test levenberg_marquardt --no-run`. Alternate the resulting test executables between revisions under `taskset -c 2`, filtering `optimizer` to `thousand_dof_dense_solve` and `levenberg_marquardt` to `benchmark`, with `--exact --ignored --nocapture --test-threads=1`.
