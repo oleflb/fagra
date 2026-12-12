@@ -1,5 +1,7 @@
 mod batch;
 
+use faer::MatRef;
+
 use crate::{
     BlockId, EvaluationError, Factor, FactorBatch, FactorId, FactorKey, KeyError,
     LinearizationSink, Real, SolverError,
@@ -75,6 +77,33 @@ impl<R> Default for GaussianScratch<R> {
 }
 
 impl<R: Real> GaussianFactor<R> {
+    pub(super) fn set_prior_rows(
+        &mut self,
+        jacobian: MatRef<'_, R>,
+        residual: &[R],
+    ) -> Result<(), EvaluationError> {
+        if jacobian.nrows() != residual.len() {
+            return Err(EvaluationError::DimensionMismatch);
+        }
+        let stride = jacobian
+            .ncols()
+            .checked_add(1)
+            .ok_or(EvaluationError::DimensionMismatch)?;
+        let length = residual
+            .len()
+            .checked_mul(stride)
+            .ok_or(EvaluationError::DimensionMismatch)?;
+
+        self.stride = stride;
+        self.rows.clear();
+        self.rows.reserve(length);
+        for (row, &value) in residual.iter().enumerate() {
+            self.rows.extend(jacobian.row(row).iter());
+            self.rows.push(value);
+        }
+        Ok(())
+    }
+
     pub(super) fn collect<S: StateSchema<Scalar = R>, F: FactorSchema<S, Scalar = R>>(
         &mut self,
         states: &mut S,

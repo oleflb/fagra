@@ -287,26 +287,14 @@ impl Replay {
                 work.factors_linearized += 1;
                 work.dependencies_visited += blocks.len();
                 let rows = cache.rows.get_mut(&id).ok_or(KeyError::Unknown)?;
-                debug_assert_eq!(rows.stride, jacobian.ncols() + 1);
+                debug_assert_eq!(rows.stride.checked_sub(1), Some(jacobian.ncols()));
                 debug_assert!(
                     rows.columns
                         .iter()
                         .map(|b| (b.id, b.offset..b.offset + b.width))
                         .eq(blocks.iter().cloned())
                 );
-                let stride = rows.stride;
-                let length = residual
-                    .len()
-                    .checked_mul(stride)
-                    .ok_or(EvaluationError::DimensionMismatch)?;
-                rows.rows.clear();
-                rows.rows.reserve(length);
-                for (row, &value) in residual.iter().enumerate() {
-                    rows.rows
-                        .extend((0..jacobian.ncols()).map(|col| jacobian[(row, col)]));
-                    rows.rows.push(value);
-                }
-                Ok(())
+                rows.set_prior_rows(jacobian, residual).map_err(Into::into)
             },
         )
     }
@@ -340,14 +328,7 @@ impl<R: Real, S: StateSchema<Scalar = R>> FactorVisitor<S, R> for CollectBatches
                     self.cache.spare_rows.push(std::mem::take(rows));
                 }
             }
-            self.cache.scratch.collect_batch(
-                self.states,
-                model,
-                selection,
-                &self.cache.index,
-                &mut self.cache.batch_rows,
-                &mut self.cache.spare_rows,
-            )
+            self.cache.stage_batch(self.states, model, selection)
         })
     }
 }

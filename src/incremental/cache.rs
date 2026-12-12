@@ -7,8 +7,8 @@ use super::{
     linearization::{GaussianFactor, GaussianScratch},
 };
 use crate::{
-    BlockId, EvaluationError, Factor, FactorBatch, FactorId, KeyError, LinearizationSink, Real,
-    SolverError, Variable,
+    BlockId, EvaluationError, Factor, FactorBatch, FactorId, FactorSelection, KeyError,
+    LinearizationSink, Real, SolverError, Variable,
     factors::{FactorSchema, FactorVisitor},
     marginalization::{Priors, anchor_index::AnchorIndex},
     optimization::Block,
@@ -80,33 +80,17 @@ impl<R: Real> Cache<R> {
         factors.visit(&mut RebuildFactors {
             states,
             cache: self,
-            batch_rows: Vec::new(),
         })?;
 
         priors.visit_linearized(states, |id, blocks, jacobian, residual| {
-            let stride = jacobian
-                .ncols()
-                .checked_add(1)
-                .ok_or(EvaluationError::DimensionMismatch)?;
-            let len = residual
-                .len()
-                .checked_mul(stride)
-                .ok_or(EvaluationError::DimensionMismatch)?;
             let mut rows = self.spare_rows.pop().unwrap_or_default();
-            rows.stride = stride;
+            rows.set_prior_rows(jacobian, residual)?;
             rows.columns.clear();
             rows.columns.extend(blocks.iter().map(|(id, range)| Block {
                 id: *id,
                 offset: range.start,
                 width: range.len(),
             }));
-            rows.rows.clear();
-            rows.rows.reserve(len);
-            for (row, &value) in residual.iter().enumerate() {
-                rows.rows
-                    .extend((0..jacobian.ncols()).map(|col| jacobian[(row, col)]));
-                rows.rows.push(value);
-            }
             self.register(id, rows)?;
             self.prior_ids.insert(id);
             Ok(())
@@ -122,13 +106,25 @@ impl<R: Real> Cache<R> {
         id: FactorId,
     ) -> Result<Option<BlockId>, SolverError> {
         self.scratch.collect(states, factors, id)?;
-        let mut rows = self.take_spare_rows(self.scratch.row_entries());
+        let mut rows = GaussianFactor::take_spare(&mut self.spare_rows, self.scratch.row_entries());
         self.scratch.take_rows(&mut rows)?;
         self.register(id, rows)
     }
 
-    pub(super) fn take_spare_rows(&mut self, entries: usize) -> GaussianFactor<R> {
-        GaussianFactor::take_spare(&mut self.spare_rows, entries)
+    pub(super) fn stage_batch<S: StateSchema<Scalar = R>, B: FactorBatch<S, Scalar = R>>(
+        &mut self,
+        states: &S,
+        model: &B,
+        selection: FactorSelection<'_, B::Factor>,
+    ) -> Result<(), SolverError> {
+        self.scratch.collect_batch(
+            states,
+            model,
+            selection,
+            &self.index,
+            &mut self.batch_rows,
+            &mut self.spare_rows,
+        )
     }
 
     pub(super) fn recycle_batch_rows(&mut self) {
@@ -195,7 +191,6 @@ impl<R: Real> StateVisitor<R> for RegisterBlocks<'_> {
 struct RebuildFactors<'a, S, R> {
     states: &'a mut S,
     cache: &'a mut Cache<R>,
-    batch_rows: Vec<(FactorId, GaussianFactor<R>)>,
 }
 
 impl<S: StateSchema<Scalar = R>, R: Real> FactorVisitor<S, R> for RebuildFactors<'_, S, R> {
@@ -224,18 +219,17 @@ impl<S: StateSchema<Scalar = R>, R: Real> FactorVisitor<S, R> for RebuildFactors
         &mut self,
         pool: &mut BatchPool<B, B::Factor>,
     ) -> Result<(), Self::Error> {
+        let cache = &mut self.cache;
         for (_, model, selection) in pool.iter() {
-            self.cache.scratch.collect_batch(
-                self.states,
-                model,
-                selection,
-                &self.cache.index,
-                &mut self.batch_rows,
-                &mut self.cache.spare_rows,
-            )?;
-            for (id, rows) in self.batch_rows.drain(..) {
-                self.cache.register(id, rows)?;
+            cache.stage_batch(self.states, model, selection)?;
+            for slot in 0..cache.batch_rows.len() {
+                let (id, rows) = &mut cache.batch_rows[slot];
+                let (id, rows) = (*id, std::mem::take(rows));
+                cache
+                    .register(id, rows)
+                    .inspect_err(|_| cache.recycle_batch_rows())?;
             }
+            cache.batch_rows.clear();
         }
         Ok(())
     }
