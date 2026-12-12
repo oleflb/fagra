@@ -1,5 +1,7 @@
 //! Square-root elimination and solver-owned, fixed-reference manifold priors.
 
+pub(crate) mod anchor_index;
+
 #[cfg(test)]
 mod tests;
 
