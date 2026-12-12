@@ -127,6 +127,7 @@ impl<R: Real> Priors<R> {
     /// here. `blocks` partitions `J` in natural separator order with message-local offsets.
     /// `constant` is only the new irreducible cost. Zero rows publish no new prior.
     /// `separator_ids` is caller-owned duplicate-check scratch, cleared before use.
+    /// `anchor_index` must describe the graph before the new anchors are appended.
     /// On error the old priors, cost and state values remain intact. The caller handles
     /// ordinary factors and state/point membership after success.
     pub(crate) fn replace_from_message<S: IncrementalStates<Scalar = R>>(
@@ -136,6 +137,7 @@ impl<R: Real> Priors<R> {
         leaf_message: (&[Block], MatRef<'_, R>, R),
         absorbed: &HashSet<FactorId>,
         separator_ids: &mut HashSet<BlockId>,
+        anchor_index: &mut anchor_index::AnchorIndex,
     ) -> Result<Option<FactorId>, SolverError> {
         let (blocks, message, constant) = leaf_message;
         let rows = message.nrows();
@@ -208,17 +210,19 @@ impl<R: Real> Priors<R> {
                 .extend(blocks.iter().map(|b| (b.id, b.offset..b.offset + b.width)));
         }
 
-        if !absorbed.is_empty() {
-            let Ok(()) = pending.states.visit(&mut DeleteAnchors(absorbed));
-            let entries = &mut pending.priors.entries;
-            for id in absorbed {
-                let prior = entries.remove(id.0).expect("preflighted prior");
-                pending.priors.spare.push(prior);
-            }
+        let new = pending.new.map(FactorId);
+        let prepared =
+            anchor_index.prepare_replace(pending.priors, pending.states, new, absorbed)?;
+        // The fallible phase is over; swap-removal can move anchors off the pending tail.
+        pending.published = true;
+        prepared.commit();
+        let entries = &mut pending.priors.entries;
+        for id in absorbed {
+            let prior = entries.remove(id.0).expect("preflighted prior");
+            pending.priors.spare.push(prior);
         }
         pending.priors.constant = constant;
-        pending.published = true;
-        Ok(pending.new.map(FactorId))
+        Ok(new)
     }
 
     pub(crate) fn checkpoint(&self) -> PriorCheckpoint<R> {
@@ -344,7 +348,7 @@ impl<R: Real> Priors<R> {
         self.visit_selected_linearized(states, None, visit)
     }
 
-    pub(crate) fn visit_selected_linearized<S: StateSchema<Scalar = R>>(
+    fn visit_selected_linearized<S: StateSchema<Scalar = R>>(
         &mut self,
         states: &mut S,
         selected: Option<&HashSet<FactorId>>,

@@ -10,7 +10,7 @@ use crate::{
     BlockId, EvaluationError, Factor, FactorBatch, FactorId, KeyError, LinearizationSink, Real,
     SolverError, Variable,
     factors::{FactorSchema, FactorVisitor},
-    marginalization::Priors,
+    marginalization::{Priors, anchor_index::AnchorIndex},
     optimization::Block,
     states::{StateSchema, StateVisitor},
     storage::{BatchPool, FactorPool, StatePool},
@@ -23,6 +23,7 @@ pub(super) struct Cache<R> {
     /// Dense live keys, sorted by group and insertion sequence on rebuild.
     pub(super) blocks: Vec<BlockId>,
     pub(super) prior_ids: HashSet<FactorId>,
+    pub(super) anchor_index: AnchorIndex,
     pub(super) scratch: GaussianScratch<R>,
     pub(super) spare_rows: Vec<GaussianFactor<R>>,
     pub(super) batch_rows: Vec<(FactorId, GaussianFactor<R>)>,
@@ -35,6 +36,7 @@ impl<R> Default for Cache<R> {
             rows: HashMap::new(),
             blocks: Vec::new(),
             prior_ids: HashSet::new(),
+            anchor_index: AnchorIndex::default(),
             scratch: GaussianScratch::default(),
             spare_rows: Vec::new(),
             batch_rows: Vec::new(),
@@ -108,7 +110,9 @@ impl<R: Real> Cache<R> {
             self.register(id, rows)?;
             self.prior_ids.insert(id);
             Ok(())
-        })
+        })?;
+        self.anchor_index.rebuild(states);
+        Ok(())
     }
 
     pub(super) fn insert_factor<S: StateSchema<Scalar = R>, F: FactorSchema<S, Scalar = R>>(

@@ -173,27 +173,28 @@ fn manifold_prior_uses_the_current_chart_derivative() {
 
 crate::states! { RetirementStates { scalars: Vector<1> } }
 
+struct SetTheta<const N: usize>([f64; N]);
+
+impl<const N: usize> PointVisitor<f64> for SetTheta<N> {
+    type Error = Infallible;
+
+    fn pool<T: Variable<Scalar = f64> + Clone>(
+        &mut self,
+        _: &mut StatePool<T>,
+        points: &mut PoolPoints<T>,
+    ) -> Result<(), Infallible> {
+        points.theta.clear();
+        for value in self.0 {
+            let mut tangent = T::identity().log();
+            tangent.fill(value);
+            points.theta.push(T::exp(&tangent));
+        }
+        Ok(())
+    }
+}
+
 #[test]
 fn cached_message_failure_preserves_old_prior_and_allows_retry() -> Result<(), SolverError> {
-    struct SetTheta([f64; 2]);
-    impl PointVisitor<f64> for SetTheta {
-        type Error = Infallible;
-
-        fn pool<T: Variable<Scalar = f64> + Clone>(
-            &mut self,
-            _: &mut StatePool<T>,
-            points: &mut PoolPoints<T>,
-        ) -> Result<(), Infallible> {
-            points.theta.clear();
-            for value in self.0 {
-                let mut tangent = T::identity().log();
-                tangent.fill(value);
-                points.theta.push(T::exp(&tangent));
-            }
-            Ok(())
-        }
-    }
-
     let mut states = RetirementStates::default();
     let pool: &mut StatePool<Vector<1>> = states.pool_mut();
     let first = pool.insert(Vector::exp(&Vector::tangent_from_slice(&[2.0])));
@@ -215,6 +216,7 @@ fn cached_message_failure_preserves_old_prior_and_allows_retry() -> Result<(), S
     let Ok(()) = states.visit_points(&mut points, &mut SetTheta(valid_theta));
     let mut priors = Priors::default();
     let mut separator_ids = HashSet::new();
+    let mut anchor_index = anchor_index::AnchorIndex::default();
     let message = faer::mat![[1.0, 1.0, 2.0]];
     let old = priors
         .replace_from_message(
@@ -223,6 +225,7 @@ fn cached_message_failure_preserves_old_prior_and_allows_retry() -> Result<(), S
             (&blocks, message.as_ref(), 4.0),
             &HashSet::new(),
             &mut separator_ids,
+            &mut anchor_index,
         )?
         .expect("nonempty prior");
     let absorbed = HashSet::from([old]);
@@ -241,6 +244,7 @@ fn cached_message_failure_preserves_old_prior_and_allows_retry() -> Result<(), S
             (separator, message, 7.0),
             &absorbed,
             &mut separator_ids,
+            &mut anchor_index,
         );
         assert!(matches!(
             error,
@@ -256,6 +260,43 @@ fn cached_message_failure_preserves_old_prior_and_allows_retry() -> Result<(), S
         assert_eq!(priors.cost(&mut states)?, 242.0);
     }
 
+    let zero = faer::mat![[0.0, 0.0, 0.0]];
+    let unaffected = priors
+        .replace_from_message(
+            &mut states,
+            &mut points,
+            (&blocks, zero.as_ref(), 0.0),
+            &HashSet::new(),
+            &mut separator_ids,
+            &mut anchor_index,
+        )?
+        .expect("nonempty prior");
+    // Both absorbed slots still match. Only a potential swap source is stale.
+    let pool: &mut StatePool<Vector<1>> = states.pool_mut();
+    pool.anchors.swap(2, 3);
+    let narrow = faer::mat![[1.0, 0.0]];
+    let error = priors.replace_from_message(
+        &mut states,
+        &mut points,
+        (&blocks[..1], narrow.as_ref(), 7.0),
+        &absorbed,
+        &mut separator_ids,
+        &mut anchor_index,
+    );
+    assert!(matches!(
+        error,
+        Err(SolverError::Evaluation(EvaluationError::InvalidEmission))
+    ));
+    let pool: &StatePool<Vector<1>> = states.pool();
+    assert_eq!(pool.anchors.len(), 4);
+    assert!(pool.anchors[..2].iter().all(|anchor| anchor.prior == old.0));
+    assert_eq!(pool.anchors[3].state, first);
+    assert_eq!(priors.entries.values.len(), 2);
+    assert_eq!(priors.constant, 4.0);
+    assert_eq!(priors.cost(&mut states)?, 242.0);
+    states.scalars.anchors.swap(2, 3);
+    anchor_index.rebuild(&mut states);
+
     let replacement = faer::mat![[2.0, 1.0, 3.0]];
     let new = priors
         .replace_from_message(
@@ -264,19 +305,116 @@ fn cached_message_failure_preserves_old_prior_and_allows_retry() -> Result<(), S
             (&blocks, replacement.as_ref(), 7.0),
             &absorbed,
             &mut separator_ids,
+            &mut anchor_index,
         )?
         .expect("nonempty prior");
     assert!(matches!(priors.entries.get(old.0), Err(KeyError::Stale)));
     let pool: &StatePool<Vector<1>> = states.pool();
-    assert_eq!(pool.anchors.len(), 2);
-    assert!(pool.anchors.iter().all(|anchor| anchor.prior == new.0));
+    assert_eq!(pool.anchors.len(), 4);
+    assert!(pool.anchors[..2].iter().all(|anchor| anchor.prior == new.0));
     let prior = priors.entries.get(new.0)?;
     assert_eq!(prior.residual, [3.0]);
     assert_eq!(prior.jacobian[(0, 0)], 2.0);
     assert_eq!(prior.jacobian[(0, 1)], 1.0);
     assert_eq!(priors.constant, 11.0);
+    let selected = HashSet::from([new, unaffected]);
+    let mut visited = HashSet::new();
+    anchor_index.visit_linearized(
+        &mut priors,
+        &mut states,
+        &selected,
+        |id, _, jacobian, residual| {
+            assert!(visited.insert(id));
+            if id == new {
+                assert_eq!(residual, [-29.0]);
+                assert_eq!((jacobian[(0, 0)], jacobian[(0, 1)]), (2.0, 1.0));
+            } else {
+                assert_eq!(residual, [0.0]);
+            }
+            Ok(())
+        },
+    )?;
+    assert_eq!(visited, selected);
     assert_eq!(priors.cost(&mut states)?, 420.5);
     Ok(())
+}
+
+#[test]
+fn retirement_preserves_residual_order_for_new_and_surviving_priors() -> Result<(), SolverError> {
+    let mut states = RetirementStates::default();
+    let unit = Vector::exp(&Vector::tangent_from_slice(&[1.0]));
+    let blocks: [Block; 4] = std::array::from_fn(|offset| Block {
+        id: states.scalars.insert(unit.clone()).block_id(),
+        offset,
+        width: 1,
+    });
+    let mut points = <RetirementStates as IncrementalStates>::Points::default();
+    let Ok(()) = states.visit_points(&mut points, &mut SetTheta([0.0; 4]));
+    let mut priors = Priors::default();
+    let mut index = anchor_index::AnchorIndex::default();
+    let mut separator_ids = HashSet::new();
+    let zero = faer::mat![[0.0, 0.0]];
+    let mut zero_prior = || {
+        priors.replace_from_message(
+            &mut states,
+            &mut points,
+            (&blocks[..1], zero.as_ref(), 0.0),
+            &HashSet::new(),
+            &mut separator_ids,
+            &mut index,
+        )
+    };
+    let first = zero_prior()?.expect("nonempty prior");
+    let second = zero_prior()?.expect("nonempty prior");
+    let message = faer::mat![[1e308, -1e308, -1e308, 1e308, 0.0]];
+    let replacement = priors
+        .replace_from_message(
+            &mut states,
+            &mut points,
+            (&blocks, message.as_ref(), 0.0),
+            &HashSet::from([first]),
+            &mut separator_ids,
+            &mut index,
+        )?
+        .expect("nonempty prior");
+    let selected = HashSet::from([replacement]);
+    let assert_order = |states: &RetirementStates| {
+        assert!(
+            states
+                .scalars
+                .anchors
+                .iter()
+                .filter(|anchor| anchor.prior == replacement.0)
+                .map(|anchor| anchor.column)
+                .eq(0..blocks.len())
+        );
+    };
+    let check = |_, _: &[_], _: MatRef<'_, f64>, residual: &[f64]| {
+        assert_eq!(residual, [0.0]);
+        Ok(())
+    };
+    assert_order(&states);
+    priors.visit_linearized(&mut states, check)?;
+    index.visit_linearized(&mut priors, &mut states, &selected, check)?;
+
+    // A rowless replacement can move a tail anchor of an unaffected prior.
+    let empty = Mat::zeros(0, 1);
+    assert_eq!(
+        priors.replace_from_message(
+            &mut states,
+            &mut points,
+            (&[], empty.as_ref(), 0.0),
+            &HashSet::from([second]),
+            &mut separator_ids,
+            &mut index,
+        )?,
+        None
+    );
+    assert_order(&states);
+    priors.visit_linearized(&mut states, check)?;
+    index.visit_linearized(&mut priors, &mut states, &selected, check)?;
+    index.rebuild(&mut states);
+    index.visit_linearized(&mut priors, &mut states, &selected, check)
 }
 
 #[test]
@@ -315,6 +453,7 @@ fn cached_pose_message_rejects_published_jacobian_overflow() -> Result<(), Solve
         (&blocks, message.as_ref(), 1.0),
         &HashSet::new(),
         &mut HashSet::new(),
+        &mut anchor_index::AnchorIndex::default(),
     );
     assert!(matches!(
         result,

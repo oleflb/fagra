@@ -122,6 +122,7 @@ impl<S: IncrementalStates> IncrementalGaussNewton<S> {
                 (separator, message, constant),
                 &scratch.priors,
                 &mut scratch.separator_ids,
+                &mut cache.anchor_index,
             )?;
 
             let commit = move |states: &mut S, factors: &mut F, _: &mut Priors<S::Scalar>| {

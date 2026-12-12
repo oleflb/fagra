@@ -279,10 +279,10 @@ impl Replay {
         priors: &mut Priors<R>,
         work: &mut ReplayWork<'_>,
     ) -> Result<(), SolverError> {
-        let before = work.factors_linearized;
-        priors.visit_selected_linearized(
+        cache.anchor_index.visit_linearized(
+            priors,
             states,
-            Some(&self.dirty_priors),
+            &self.dirty_priors,
             |id, blocks, jacobian, residual| {
                 work.factors_linearized += 1;
                 work.dependencies_visited += blocks.len();
@@ -308,11 +308,7 @@ impl Replay {
                 }
                 Ok(())
             },
-        )?;
-        if work.factors_linearized - before != self.dirty_priors.len() {
-            return Err(KeyError::Unknown.into());
-        }
-        Ok(())
+        )
     }
 }
 
