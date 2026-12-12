@@ -36,13 +36,14 @@ where
     S: IncrementalStates,
     F: FactorSchema<S, Scalar = S::Scalar>,
 {
-    /// Take ownership of the graph and solver.
+    /// Take ownership of the graph and solver, preserving estimates from a current full update.
     pub fn new(graph: TrackedProblem<S, F>, solver: IncrementalGaussNewton<S>) -> Self {
+        let all_published = solver.is_current(&graph);
         Self {
             graph,
             solver,
             published: HashSet::new(),
-            all_published: false,
+            all_published,
             restart_required: false,
             history: None,
             history_pending: false,
@@ -312,11 +313,25 @@ where
     /// Materialize and return the graph. Pending edits must be updated first.
     /// On error, return the session so the caller can still edit or restart it.
     #[allow(clippy::result_large_err, reason = "Returns the session")]
-    pub fn try_into_problem(mut self) -> Result<TrackedProblem<S, F>, (Self, SolverError)> {
+    pub fn try_into_problem(self) -> Result<TrackedProblem<S, F>, (Self, SolverError)> {
+        self.try_into_parts().map(|(graph, _)| graph)
+    }
+
+    /// Materialize and return the graph and configured solver. Update pending edits first.
+    /// On error, return the session so the caller can still edit or restart it.
+    #[allow(
+        clippy::result_large_err,
+        clippy::type_complexity,
+        reason = "Return both owned parts or the original session"
+    )]
+    pub fn try_into_parts(
+        mut self,
+    ) -> Result<(TrackedProblem<S, F>, IncrementalGaussNewton<S>), (Self, SolverError)> {
         if let Err(error) = self.materialize_all() {
             return Err((self, error));
         }
-        Ok(self.graph)
+        self.solver.tree.changed = None;
+        Ok((self.graph, self.solver))
     }
 
     /// Return the graph with last-published values and pending edits, even after a failed solve.

@@ -180,6 +180,22 @@ rebuilds on retry; in a selected session call `restart_from_published()` before
 retrying. Restart preserves pending edits and discards unpublished estimates.
 `into_published_problem()` returns those values and edits even after a failure.
 
+When wrapping a graph and solver immediately after a matching full update,
+all estimates are already readable through the session. For bulk marginalization
+of a non-leaf, use `try_into_parts()` to publish every estimate and recover both
+the graph and its configured solver. If materialization fails, the error returns
+the session for recovery.
+
+```rust,ignore
+let (mut tracked, incremental) = session.try_into_parts().map_err(|(_, error)| error)?;
+tracked.marginalize(&[non_leaf.block_id()])?;
+let mut session = fagra::SelectedSession::new(tracked, incremental);
+session.update_selected(&options, &requested_survivors)?;
+```
+
+Successful bulk marginalization requests a rebuild. The next update restarts from
+the materialized values with the same solver settings.
+
 `joint_covariance_view` uses the undamped cached model. It returns blocks
 in request order in the right-tangent charts of the model's solved estimates,
 including unpublished ones. Work follows the requested ancestor paths without
@@ -700,7 +716,7 @@ rows to a graph-owned prior and keeps the surviving model current. The block
 must be a leaf and own all its incident factors. An empty outgoing message
 spanning multiple separator blocks also requires bulk elimination. For unsupported structure, use
 bulk `TrackedProblem::marginalize`; the next update rebuilds. From a selected session,
-materialize with `try_into_problem()`, marginalize the returned graph, then start a new session.
+use `try_into_parts()`, marginalize the returned graph, then start a new session with the returned solver.
 
 ## Shared evaluation and further reading
 

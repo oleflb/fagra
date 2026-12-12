@@ -519,3 +519,44 @@ fn historical_propagation_skips_small_changes_and_resyncs() -> Result<(), Solver
     close(session.approximate_estimate(middle)?.0, -0.25);
     Ok(())
 }
+
+#[test]
+fn selected_handoff_preserves_ordering_for_bulk_fallback() -> Result<(), SolverError> {
+    let mut graph = graph();
+    let root = graph.add(Scalar(0.));
+    let middle = graph.add(Scalar(0.));
+    let leaf = graph.add(Scalar(0.));
+    graph.add_factor(difference(leaf, middle, 1.))?;
+    graph.add_factor(difference(middle, root, 1.))?;
+    let anchor = graph.add_factor(prior(root, 3.))?;
+    let mut solver = IncrementalGaussNewton::new();
+    solver.set_ordering_group(&graph, root, 2)?;
+    solver.set_ordering_group(&graph, middle, 1)?;
+    let options = IncrementalOptions::default();
+    solver.update(&mut graph, &options)?;
+
+    let mut session = SelectedSession::new(graph, solver);
+    close(session.estimate(leaf)?.0, 1.);
+    session.remove_factor(anchor)?;
+    session.add_factor(prior(root, 5.))?;
+    let requested = [root.block_id()];
+    session.update_selected(&options, &requested)?;
+    assert!(matches!(session.estimate(leaf), Err(KeyError::Stale)));
+    assert!(matches!(
+        session.retire_leaf(middle.block_id()),
+        Err(SolverError::Evaluation(
+            EvaluationError::UnsupportedStructure
+        ))
+    ));
+
+    let (mut graph, solver) = session.try_into_parts().map_err(|(_, error)| error)?;
+    close(graph.get(middle)?.0, 4.);
+    close(graph.get(leaf)?.0, 3.);
+    graph.marginalize(&[middle.block_id()])?;
+    let mut session = SelectedSession::new(graph, solver);
+    assert!(matches!(session.estimate(root), Err(KeyError::Stale)));
+    assert!(session.update_selected(&options, &requested)?.rebuilt);
+    assert_eq!(session.retire_leaf(leaf.block_id())?.removed_states, 1);
+    close(session.estimate(root)?.0, 5.);
+    Ok(())
+}
