@@ -93,6 +93,17 @@ impl<R: Real> Tree<R> {
         self.tolerance
     }
 
+    /// Estimate repair work as the cube of the frontal and separator width.
+    pub(super) fn parent_and_work(&self, id: BlockId) -> (Option<BlockId>, u64) {
+        let node = &self.nodes[&id];
+        let separator = node
+            .separator
+            .last()
+            .map_or(0, |col| col.offset.saturating_add(col.width));
+        let width = u64::try_from(node.delta.len().saturating_add(separator)).unwrap_or(u64::MAX);
+        (node.parent, width.saturating_pow(3))
+    }
+
     /// Check all live blocks are present in strict index order before mutating.
     /// If assembly fails after validation, rebuild again before use.
     pub(super) fn rebuild(

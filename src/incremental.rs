@@ -7,6 +7,8 @@ mod policy;
 mod query;
 mod replay;
 mod retirement;
+#[allow(dead_code, reason = "The budgeted policy will select refreshes")]
+mod scheduling;
 mod session;
 mod solver;
 mod tree;
