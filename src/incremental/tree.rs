@@ -1,5 +1,7 @@
 #![allow(dead_code, reason = "The incremental solver will consume the forest")]
 
+pub(super) mod solve;
+
 use std::collections::{HashMap, hash_map::Entry};
 
 use faer::MatRef;
