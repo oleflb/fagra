@@ -1,8 +1,3 @@
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "The incremental tree will consume these fronts")
-)]
-
 use faer::MatRef;
 
 use crate::{

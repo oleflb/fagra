@@ -180,6 +180,14 @@ impl<S: StateSchema, F: FactorSchema<S, Scalar = S::Scalar>> TrackedProblem<S, F
         self.acknowledged == Some(stamp) && self.changes.is_empty()
     }
 
+    /// Borrow states for schema visitation against the current model, without editing the graph.
+    pub(crate) fn current_states(&mut self, stamp: PoolId) -> Result<&mut S, SolverError> {
+        if !self.is_current(stamp) {
+            return Err(KeyError::Stale.into());
+        }
+        Ok(self.problem.incremental_parts().0)
+    }
+
     /// Retire one leaf against the current model without replaying graph edits.
     ///
     /// `stage` must preflight all graph and cache edits before publication. It

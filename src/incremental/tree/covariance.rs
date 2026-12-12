@@ -3,7 +3,7 @@ use std::{
     ops::Range,
 };
 
-use super::Tree;
+use super::{Tree, solve::SolveScratch};
 use crate::{
     BlockId, Covariance, CovarianceBlock, EvaluationError, KeyError, Real, SolverError,
     covariance::block_width,
@@ -13,6 +13,7 @@ use crate::{
 };
 
 pub(in crate::incremental) struct CovarianceWorkspace<R: Real> {
+    solve: SolveScratch<R>,
     blocks: Vec<CovarianceBlock>,
     order: Vec<((usize, u64), BlockId)>,
     offsets: HashMap<BlockId, Range<usize>>,
@@ -28,6 +29,7 @@ pub(in crate::incremental) struct CovarianceWorkspace<R: Real> {
 impl<R: Real> Default for CovarianceWorkspace<R> {
     fn default() -> Self {
         Self {
+            solve: SolveScratch::default(),
             blocks: Vec::new(),
             order: Vec::new(),
             offsets: HashMap::new(),
@@ -43,18 +45,21 @@ impl<R: Real> Default for CovarianceWorkspace<R> {
 }
 
 impl<R: Real> CovarianceWorkspace<R> {
-    /// Return the undamped covariance in request order at the selected states' current deltas.
-    /// The caller must supply a current forest and current deltas for the requested keys.
+    /// Return undamped covariance in request order, in the right-tangent charts
+    /// at the estimates obtained by backsolving the current forest.
     pub(in crate::incremental) fn query<S: StateSchema<Scalar = R>>(
         &mut self,
-        tree: &Tree<R>,
+        tree: &mut Tree<R>,
         index: &GraphIndex,
         states: &mut S,
         blocks: &[BlockId],
     ) -> Result<Covariance<'_, R>, SolverError> {
         let result = self
             .prepare(tree, index, states, blocks)
-            .and_then(|(rows, columns)| self.compute(tree, states, rows, columns));
+            .and_then(|(rows, columns)| {
+                tree.solve(blocks, &mut self.solve)?;
+                self.compute(tree, states, rows, columns)
+            });
         // Remove only this query's entries, even after warming a larger closure.
         for &(_, key) in &self.order {
             self.offsets.remove(&key);
@@ -240,36 +245,32 @@ mod tests {
         assert!(index.register_block(u, 0, (0, 2)));
         let factor = FactorId(u.0);
         index.register_factor(factor, [p, r])?;
-        // R = I with a coupling from the pose's last coordinate to the root.
+        // R = I with one coupling to the root and a residual that shifts the pose.
         let rows = (0..7)
-            .flat_map(|row| (0..8).map(move |col| f64::from(row == col || (row, col) == (5, 6))))
+            .flat_map(|row| {
+                (0..8).map(move |col| match (row, col) {
+                    (0, 7) => -2.0,
+                    (5, 6) => 1.0,
+                    _ => f64::from(row == col),
+                })
+            })
             .collect();
         let factors = HashMap::from([(
             factor,
             GaussianFactor {
-                columns: vec![
-                    Block {
-                        id: p,
-                        offset: 0,
-                        width: 6,
-                    },
-                    Block {
-                        id: r,
-                        offset: 6,
-                        width: 1,
-                    },
-                ],
+                columns: [(p, 0, 6), (r, 6, 1)]
+                    .map(|(id, offset, width)| Block { id, offset, width })
+                    .into(),
                 rows,
                 stride: 8,
             },
         )]);
         let mut tree = Tree::default();
         tree.rebuild(&[p, r, u], &index, &factors, None)?;
-        // This chart adds the last pose coordinate to its second coordinate.
-        tree.nodes.get_mut(&p).unwrap().delta[0] = 2.0;
 
         let mut work = CovarianceWorkspace::default();
-        let result = work.query(&tree, &index, &mut states, &[r, p])?;
+        let result = work.query(&mut tree, &index, &mut states, &[r, p])?;
+        assert_eq!(tree.delta(p)[0], 2.0);
         assert_eq!(result.blocks()[0].id, r);
         assert_eq!(result.blocks()[1].offset, 1);
         let cross = result.block(root, pose)?;
@@ -280,15 +281,19 @@ mod tests {
         assert_eq!(work.rhs.len(), 7 * 7);
         let rhs_capacity = work.rhs.capacity();
 
-        let result = work.query(&tree, &index, &mut states, &[p])?;
+        let result = work.query(&mut tree, &index, &mut states, &[p])?;
         assert!((result.matrix()[(1, 1)] - 3.0).abs() < 1e-12);
         assert_eq!(work.rhs.len(), 7 * 6);
         assert_eq!(work.rhs.capacity(), rhs_capacity);
         assert_eq!(work.order.len(), 2);
+        tree.nodes.get_mut(&p).unwrap().front = Default::default();
         assert!(matches!(
-            work.query(&tree, &index, &mut states, &[p, p]),
+            work.query(&mut tree, &index, &mut states, &[p, p]),
             Err(SolverError::DuplicateCovarianceBlock)
         ));
+        assert!(work.offsets.is_empty());
+        assert!(work.query(&mut tree, &index, &mut states, &[p]).is_err());
+        assert!(work.offsets.is_empty());
         Ok(())
     }
 }
