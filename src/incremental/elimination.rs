@@ -1,4 +1,6 @@
-use faer::{ColRef, MatRef};
+use std::ops::Range;
+
+use faer::{ColRef, MatMut, MatRef};
 
 use crate::{
     EvaluationError, Real, SolverError,
@@ -216,57 +218,92 @@ impl<R: Real> Front<R> {
         Ok(())
     }
 
-    /// Solve one column of `Rᵀ Y = E` through this front.
+    /// Solve `Rᵀ Y = E` for all RHS columns through this front.
     ///
-    /// Read `frontal_rhs` in original column order and solve `Rffᵀ y = Pᵀ frontal_rhs`,
-    /// where `P` is the frontal column permutation. Write `y` in conditional row
-    /// order to `output`, which must have the same length as `frontal_rhs`.
-    /// Subtract `Rfsᵀ y` from `separator_rhs` in natural separator order for the next front.
-    /// Both output slices are caller-owned scratch and may be partially updated on error.
-    pub(super) fn solve_transpose(
+    /// The frontal rows enter in original order and leave in conditional row order.
+    /// Subtract `Rfsᵀ Y` from the separator RHS rows in place. The caller must pass
+    /// mutually disjoint separator ranges, listed in natural separator order.
+    /// `solution` is one front-width scratch column.
+    /// The RHS may be partially updated on error.
+    pub(super) fn solve_transpose_batch(
         &self,
-        frontal_rhs: &[R],
-        separator_rhs: &mut [R],
-        output: &mut [R],
+        rhs: MatMut<'_, R>,
+        frontal: Range<usize>,
+        separators: &[Range<usize>],
+        solution: &mut [R],
     ) -> Result<(), SolverError> {
         let width = self.conditional.nrows();
-        if frontal_rhs.len() != width
-            || output.len() != width
-            || self.conditional.ncols().checked_sub(width + 1) != Some(separator_rhs.len())
+        let Some(separator_width) = self.conditional.ncols().checked_sub(width + 1) else {
+            return Err(EvaluationError::DimensionMismatch.into());
+        };
+        let row_count = rhs.nrows();
+        if frontal.start > frontal.end
+            || frontal.end > row_count
+            || frontal.len() != width
+            || solution.len() != width
+            || separators.iter().try_fold(0_usize, |width, range| {
+                if range.start > range.end
+                    || range.end > row_count
+                    || (!frontal.is_empty()
+                        && !range.is_empty()
+                        && range.start < frontal.end
+                        && frontal.start < range.end)
+                {
+                    return None;
+                }
+                width.checked_add(range.len())
+            }) != Some(separator_width)
         {
             return Err(EvaluationError::DimensionMismatch.into());
         }
-        if frontal_rhs
-            .iter()
-            .chain(separator_rhs.iter())
-            .any(|value| !value.is_finite())
-        {
-            return Err(EvaluationError::InvalidEvaluation.into());
-        }
 
-        for row in 0..width {
-            let mut value = frontal_rhs[self.permutation[row]];
-            for (col, &solved) in output[..row].iter().enumerate() {
-                value -= self.conditional[(col, row)] * solved;
+        for mut column in rhs.col_iter_mut() {
+            if frontal
+                .clone()
+                .chain(separators.iter().flat_map(|range| range.clone()))
+                .any(|row| !column[row].is_finite())
+            {
+                return Err(EvaluationError::InvalidEvaluation.into());
             }
-            let solved = value / self.conditional[(row, row)];
-            if !solved.is_finite() {
-                return Err(SolverError::LinearSolveFailed);
+
+            for (row, &original) in self.permutation.iter().enumerate() {
+                let coefficients = self.conditional.col_as_slice(row);
+                let value = subtract_products(
+                    column[frontal.start + original],
+                    coefficients,
+                    &solution[..row],
+                );
+                let solved = value / coefficients[row];
+                if !solved.is_finite() {
+                    return Err(SolverError::LinearSolveFailed);
+                }
+                solution[row] = solved;
             }
-            output[row] = solved;
-        }
-        for (col, rhs) in separator_rhs.iter_mut().enumerate() {
-            let mut value = *rhs;
-            for (row, &solved) in output.iter().enumerate() {
-                value -= self.conditional[(row, width + col)] * solved;
+            for (row, &value) in frontal.clone().zip(solution.iter()) {
+                column[row] = value;
             }
-            if !value.is_finite() {
-                return Err(SolverError::LinearSolveFailed);
+
+            let separator_rows = separators.iter().flat_map(|range| range.clone());
+            for (index, row) in separator_rows.enumerate() {
+                let coefficients = self.conditional.col_as_slice(width + index);
+                let value = subtract_products(column[row], coefficients, solution);
+                if !value.is_finite() {
+                    return Err(SolverError::LinearSolveFailed);
+                }
+                column[row] = value;
             }
-            *rhs = value;
         }
         Ok(())
     }
+}
+
+fn subtract_products<R: Real>(value: R, coefficients: &[R], solution: &[R]) -> R {
+    coefficients
+        .iter()
+        .zip(solution)
+        .fold(value, |value, (&coefficient, &solved)| {
+            value - coefficient * solved
+        })
 }
 
 fn is_finite<R: Real>(matrix: MatRef<'_, R>) -> bool {
@@ -334,23 +371,53 @@ fn transpose_solve_matches_pivoted_solution_and_covariance_cross_term() {
         [0.0, 2.0, 4.0, 2.0, -7.0]
     ]);
 
-    let mut frontal_column = [f64::NAN; 2];
-    let mut frontal_tail = [0.0; 2];
+    let mut rhs = faer::mat![[0.0, 0.0], [0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
     front
-        .solve_transpose(&[0.0, 1.0], &mut frontal_tail, &mut frontal_column)
+        .solve_transpose_batch(
+            rhs.as_dyn_stride_mut(),
+            1..3,
+            &[3..4, 0..1],
+            &mut [f64::NAN; 2],
+        )
         .unwrap();
-    assert_eq!(frontal_column, [0.5, -0.25]);
-    assert_eq!(frontal_tail, [-0.5, 1.5]);
-
-    let mut separator_column = [f64::NAN; 2];
-    let mut separator_tail = [1.0, 0.0];
-    front
-        .solve_transpose(&[0.0; 2], &mut separator_tail, &mut separator_column)
-        .unwrap();
-    assert_eq!(separator_column, [0.0; 2]);
-    assert_eq!(separator_tail, [1.0, 0.0]);
+    assert_eq!(
+        rhs,
+        faer::mat![[1.5, 0.0], [0.5, 0.0], [-0.25, 0.0], [-0.5, 1.0]]
+    );
 
     // The separator basis has zero frontal rows, and the parent block is 2I.
-    let cross = (frontal_tail[0] * separator_tail[0] + frontal_tail[1] * separator_tail[1]) / 4.0;
+    let cross = (rhs[(3, 0)] * rhs[(3, 1)] + rhs[(0, 0)] * rhs[(0, 1)]) / 4.0;
     assert_eq!(cross, -0.125);
+
+    rhs[(1, 0)] = 0.0;
+    rhs[(2, 0)] = f64::MAX;
+    assert!(matches!(
+        front.solve_transpose_batch(rhs.as_dyn_stride_mut(), 1..3, &[3..4, 0..1], &mut [0.0; 2]),
+        Err(SolverError::LinearSolveFailed)
+    ));
+}
+
+#[cfg(test)]
+#[test]
+fn transpose_solve_zero_width_checks_f32_separator_rhs() -> Result<(), SolverError> {
+    let mut front = Front::<f32>::default();
+    front.conditional.resize(0, 3);
+    let expected = faer::mat![[1.0_f32, 2.0], [3.0, 4.0]];
+    let mut rhs = expected.clone();
+    let separator = 0..2;
+    let separators = std::slice::from_ref(&separator);
+
+    front.solve_transpose_batch(rhs.as_dyn_stride_mut(), 1..1, separators, &mut [])?;
+    assert_eq!(rhs, expected);
+
+    assert!(matches!(
+        front.solve_transpose_batch(rhs.as_dyn_stride_mut(), 1..1, &[], &mut []),
+        Err(SolverError::Evaluation(EvaluationError::DimensionMismatch))
+    ));
+    rhs[(1, 1)] = f32::NAN;
+    assert!(matches!(
+        front.solve_transpose_batch(rhs.as_dyn_stride_mut(), 1..1, separators, &mut []),
+        Err(SolverError::Evaluation(EvaluationError::InvalidEvaluation))
+    ));
+    Ok(())
 }

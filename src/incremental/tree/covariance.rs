@@ -3,6 +3,8 @@ use std::{
     ops::Range,
 };
 
+use faer::MatMut;
+
 use super::{Tree, solve::SolveScratch};
 use crate::{
     BlockId, Covariance, CovarianceBlock, EvaluationError, KeyError, Real, SolverError,
@@ -18,11 +20,10 @@ pub(in crate::incremental) struct CovarianceWorkspace<R: Real> {
     order: Vec<((usize, u64), BlockId)>,
     offsets: HashMap<BlockId, Range<usize>>,
     peak_nodes: usize,
-    routes: Vec<(Range<usize>, Range<usize>)>,
+    routes: Vec<Range<usize>>,
     rhs: Vec<R>,
     chart: MatrixBuffer<R>,
     result: MatrixBuffer<R>,
-    separator_rhs: Vec<R>,
     solution: Vec<R>,
 }
 
@@ -38,7 +39,6 @@ impl<R: Real> Default for CovarianceWorkspace<R> {
             rhs: Vec::new(),
             chart: MatrixBuffer::default(),
             result: MatrixBuffer::default(),
-            separator_rhs: Vec::new(),
             solution: Vec::new(),
         }
     }
@@ -171,27 +171,16 @@ impl<R: Real> CovarianceWorkspace<R> {
                 let end = separator_width
                     .checked_add(block.width)
                     .ok_or(EvaluationError::DimensionMismatch)?;
-                self.routes.push((rows.clone(), separator_width..end));
+                self.routes.push(rows.clone());
                 separator_width = end;
             }
-            self.separator_rhs.resize(separator_width, R::zero());
             self.solution.resize(frontal.len(), R::zero());
-            for col in 0..columns {
-                let values = &mut self.rhs[col * rows..(col + 1) * rows];
-                for (global, local) in &self.routes {
-                    self.separator_rhs[local.clone()].copy_from_slice(&values[global.clone()]);
-                }
-                let frontal_rhs = &mut values[frontal.clone()];
-                node.front.solve_transpose(
-                    frontal_rhs,
-                    &mut self.separator_rhs,
-                    &mut self.solution,
-                )?;
-                frontal_rhs.copy_from_slice(&self.solution);
-                for (global, local) in &self.routes {
-                    values[global.clone()].copy_from_slice(&self.separator_rhs[local.clone()]);
-                }
-            }
+            node.front.solve_transpose_batch(
+                MatMut::from_column_major_slice_mut(&mut self.rhs, rows, columns),
+                frontal.clone(),
+                &self.routes,
+                &mut self.solution,
+            )?;
         }
 
         // Form YᵀY directly from the retained columns without multiplication scratch.
