@@ -235,7 +235,6 @@ impl<R: Real> LeastSquaresBackend for DenseNormalCholesky<R> {
 impl<R: Real> DenseNormalCholesky<R> {
     // Tiny residuals do too little arithmetic to amortize matrix-product dispatch.
     // Keep the row count static so the compiler can unroll these short dot products.
-    // The four-row cutoff is measured in docs/normal-performance.md.
     fn accumulate_small<'a, Rows: Dim>(
         &mut self,
         residual: VectorView<'_, R, Rows>,
